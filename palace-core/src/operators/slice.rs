@@ -1,4 +1,3 @@
-use ash::vk;
 use itertools::Itertools;
 
 use crate::{
@@ -7,6 +6,7 @@ use crate::{
     data::{ChunkCoordinate, GlobalCoordinate, LocalCoordinate},
     dim::{DDyn, DynDimension, SmallerDim},
     dtypes::{DType, ElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     vec::Vector,
@@ -214,10 +214,10 @@ pub fn slice_and_rechunk<D: DynDimension, T: ElementType>(
                                     input.chunks.request_gpu(
                                         device.id,
                                         *pos,
-                                        DstBarrierInfo {
-                                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                            access: vk::AccessFlags2::SHADER_READ,
-                                        },
+                                        DstBarrierInfo::from_semantics(
+                                            Stage::COMPUTE_SHADER,
+                                            Access::SHADER_READ,
+                                        ),
                                     )
                                 })))
                                 .await;
@@ -261,10 +261,10 @@ pub fn slice_and_rechunk<D: DynDimension, T: ElementType>(
                             unsafe {
                                 gpu_chunk_out.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }

@@ -1,4 +1,3 @@
-use ash::vk;
 use futures::StreamExt;
 use id::Identify;
 
@@ -8,6 +7,7 @@ use crate::{
     data::GlobalCoordinate,
     dim::DynDimension,
     dtypes::{DType, ElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     task::RequestStream,
@@ -270,10 +270,7 @@ void main() {
                     .submit(kernel.chunks.request_gpu(
                         device.id,
                         ChunkIndex(0),
-                        DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_READ,
-                        },
+                        DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ),
                     ))
                     .await;
 
@@ -292,10 +289,10 @@ void main() {
                         input.chunks.request_gpu(
                             device.id,
                             m_in.chunk_index(pos),
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_READ,
-                            },
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ,
+                            ),
                         )
                     }));
 
@@ -376,10 +373,10 @@ void main() {
                     unsafe {
                         gpu_brick_out.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
                         )
                     };
                 }

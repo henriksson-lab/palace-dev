@@ -44,7 +44,11 @@ layout(scalar, binding = 4) buffer RayColorBuffer {
     u8vec4 values[];
 } state_colors;
 
-layout(std430, binding = 5) buffer TFTableBuffer {
+layout(std430, binding = 5) buffer RayDistanceBuffer {
+    float values[];
+} state_depth;
+
+layout(std430, binding = 6) buffer TFTableBuffer {
     u8vec4 values[];
 } tf_table;
 
@@ -98,15 +102,16 @@ u8vec4 classify(float val) {
 }
 
 #ifdef COMPOSITING_MOP
-void update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float step_size) {
+bool update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float step_size) {
     if(state_color.a < color.a) {
         state_color = color;
     }
+    return color.a > 0u;
 }
 #endif
 
 #ifdef COMPOSITING_DVR
-void update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float step_size) {
+bool update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float step_size) {
     const float REFERENCE_STEP_SIZE_INV = 256.0;
 
     vec4 sample_f = to_uniform(color);
@@ -123,6 +128,7 @@ void update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float s
     }
 
     state_color = from_uniform(state_color_f);
+    return alpha > 0.0;
 }
 #endif
 
@@ -165,6 +171,15 @@ void main()
 
         LOD root_level = vol.levels[0];
         bool valid = sample_ee(out_pos, eep, root_level);
+
+        // A frame reset must establish the attachment's no-hit sentinel for every
+        // visible pixel, including pixels whose camera ray misses the volume. The
+        // latter do not enter the ray-marching block below, so leaving this write
+        // solely to that block would expose freshly allocated GPU memory on
+        // readback.
+        float ray_distance = consts.reset_state != 0
+            ? uintBitsToFloat(0x7F800000u)
+            : state_depth.values[gID];
 
         if(valid) {
             float t = consts.reset_state != 0 ? 0.0 : state_cache.values[gID];
@@ -272,11 +287,15 @@ void main()
                             float skip_step = hmin(min_per_dim_rw);
                             float final_step = floor(skip_step/step) * step + step; //Go back onto step grid
 
+                            float sample_t = t;
                             t += final_step;
 
                             u8vec4 sample_col = classify(sampled_chunk_value);
                             float norm_step = final_step / diag;
-                            update_state(t, state_color, sample_col, norm_step);
+                            if(ray_distance == uintBitsToFloat(0x7F800000u)
+                                && update_state(t, state_color, sample_col, norm_step)) {
+                                ray_distance = sample_t;
+                            }
 
                             continue;
                         }
@@ -315,7 +334,10 @@ void main()
                         #endif
 
                         float norm_step = step / diag;
-                        update_state(t, state_color, sample_col, norm_step);
+                        if(ray_distance == uintBitsToFloat(0x7F800000u)
+                            && update_state(t, state_color, sample_col, norm_step)) {
+                            ray_distance = t;
+                        }
                     } else if(sample_state.result == SAMPLE_RES_NOT_PRESENT) {
                         uint64_t query_value = pack_tensor_query_value(sample_state.chunk_pos_linear, level_num);
                         try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE, query_value);
@@ -333,6 +355,12 @@ void main()
 
                 state_cache.values[gID] = t;
                 state_colors.values[gID] = state_color;
+                // The progressive march must never poison the paired attachment with an
+                // indeterminate distance. `+infinity` is the declared no-hit sentinel; a
+                // non-finite/negative intermediate value is not a valid physical distance.
+                state_depth.values[gID] = ray_distance >= 0.0 && !isnan(ray_distance)
+                    ? ray_distance
+                    : uintBitsToFloat(0x7F800000u);
 
                 // If we have rendered anything at all (or we are done) we can
                 // overwrite the actual (non-internal) frame buffer. This way
@@ -340,6 +368,10 @@ void main()
                 if(t == T_DONE || state_color != u8vec4(0)) {
                     output_data.values[gID] = state_color;
                 }
+            } else {
+                state_depth.values[gID] = ray_distance >= 0.0 && !isnan(ray_distance)
+                    ? ray_distance
+                    : uintBitsToFloat(0x7F800000u);
             }
         }
     }

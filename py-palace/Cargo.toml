@@ -14,11 +14,11 @@ pyo3 = { version = "0.25.1" }
 pyo3-stub-gen = { git = "https://github.com/ftilde/pyo3-stub-gen", features = ["numpy"] }
 numpy = "0.25"
 derive_more = "0.99"
-palace-core = { path = "../palace-core" }
+palace-core = { path = "../palace-core", features = ["python"] }
 palace-vvd = { path = "../palace-vvd", optional=true }
 palace-io = { path = "../palace-io" }
 palace-winit = { path = "../palace-winit" }
-state-link = { path = "../state-link" }
+state-link = { path = "../state-link", features = ["python"] }
 id = { path = "../id" }
 
 [features]

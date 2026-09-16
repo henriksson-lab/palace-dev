@@ -30,7 +30,7 @@ impl Id {
         Id::from_data(hash)
     }
     pub fn combine(ids: &[Id]) -> Self {
-        Self::combine_it(ids.into_iter().cloned())
+        Self::combine_it(ids.iter().cloned())
     }
     pub fn combine_it(ids: impl Iterator<Item = Id>) -> Self {
         let mut sha = Sha1::new();

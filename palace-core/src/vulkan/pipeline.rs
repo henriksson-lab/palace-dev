@@ -16,7 +16,8 @@ use crate::{
 };
 
 use super::shader::Shader;
-use super::{state::VulkanState, CmdBufferEpoch, CommandBuffer, DeviceContext};
+use super::{state::VulkanState, CommandBuffer, DeviceContext};
+use crate::gpu::SubmissionEpoch;
 
 pub trait PipelineType {
     const BINDPOINT: vk::PipelineBindPoint;
@@ -330,7 +331,7 @@ pub struct DynamicDescriptorSetPool {
     type_counts: Map<vk::DescriptorType, u32>,
     used_pools: Vec<vk::DescriptorPool>,
     available: Vec<vk::DescriptorSet>,
-    in_use: VecDeque<(CmdBufferEpoch, Vec<vk::DescriptorSet>)>,
+    in_use: VecDeque<(SubmissionEpoch, Vec<vk::DescriptorSet>)>,
 }
 
 impl DynamicDescriptorSetPool {

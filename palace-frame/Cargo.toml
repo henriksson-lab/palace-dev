@@ -1,0 +1,11 @@
+[package]
+name = "palace-frame"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Headless Palace frame rendering for embedded and server transports"
+
+[dependencies]
+palace-core = { path = "../palace-core", default-features = false }
+palace-io = { path = "../palace-io", features = ["zarr"] }
+palace-png = { path = "../palace-png" }

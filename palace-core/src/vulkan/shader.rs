@@ -1,6 +1,6 @@
 use ahash::HashMapExt;
 use ash::vk;
-use shaderc::ShaderKind;
+use shaderc::{ShaderKind, SpirvVersion};
 use spirq::ReflectConfig;
 use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, path::PathBuf};
 
@@ -131,6 +131,25 @@ impl<'a> Shader<'a> {
     }
 
     pub fn build(self, kind: ShaderKind) -> Result<Vec<u32>, crate::Error> {
+        self.build_with_options(kind, cfg!(debug_assertions), SpirvVersion::V1_6)
+    }
+
+    /// Compiles a shader without source-location SPIR-V instructions at the import-compatible
+    /// SPIR-V version used by portable-backend tooling.
+    ///
+    /// Tooling that imports the generated SPIR-V (for example the portable-backend retargeting
+    /// spike) needs semantic shader instructions but not debugger metadata. Runtime builds retain
+    /// the existing debug/release policy through [`Self::build`].
+    pub fn build_without_debug_info(self, kind: ShaderKind) -> Result<Vec<u32>, crate::Error> {
+        self.build_with_options(kind, false, SpirvVersion::V1_3)
+    }
+
+    fn build_with_options(
+        self,
+        kind: ShaderKind,
+        debug_info: bool,
+        spirv_version: SpirvVersion,
+    ) -> Result<Vec<u32>, crate::Error> {
         let raw_source = self.program_parts.join("");
         let source = format!("{}{}", self.config, raw_source);
 
@@ -140,7 +159,7 @@ impl<'a> Shader<'a> {
         let mut options = CompileOptions::new().unwrap();
         options.set_source_language(SourceLanguage::GLSL);
         options.set_target_env(TargetEnv::Vulkan, vk::API_VERSION_1_3);
-        options.set_target_spirv(SpirvVersion::V1_6);
+        options.set_target_spirv(spirv_version);
         options.set_include_callback(move |req_arg, include_type, _, _| {
             include_callback(
                 PathBuf::from(env!("GLSL_INCLUDE_DIR")),
@@ -149,14 +168,10 @@ impl<'a> Shader<'a> {
             )
         });
 
-        #[cfg(debug_assertions)]
-        {
+        if debug_info {
             options.set_generate_debug_info();
             options.set_optimization_level(OptimizationLevel::Zero);
-        }
-
-        #[cfg(not(debug_assertions))]
-        {
+        } else {
             options.set_optimization_level(OptimizationLevel::Performance);
         }
 

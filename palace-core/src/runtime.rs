@@ -242,6 +242,7 @@ pub struct RunTimeBuilder<'a> {
     devices: Vec<usize>, //Empty: any
     max_parallel_tasks: usize,
     max_requests_per_task: usize,
+    portable_operator_recorder: Option<Box<dyn crate::gpu::PortableOperatorRecorder>>,
 }
 
 impl<'a> RunTimeBuilder<'a> {
@@ -253,6 +254,7 @@ impl<'a> RunTimeBuilder<'a> {
             devices: Vec::new(),
             max_parallel_tasks: crate::task_graph::DEFAULT_MAX_PARALLEL_TASKS_PER_OPERATOR,
             max_requests_per_task: 64,
+            portable_operator_recorder: None,
         }
     }
     pub fn num_compute_threads(mut self, n: usize) -> Self {
@@ -311,6 +313,15 @@ impl<'a> RunTimeBuilder<'a> {
             self
         }
     }
+    /// Install an optional portable recorder. It is lent into each task context, while the
+    /// existing Vulkan device map remains available to operators that have not migrated.
+    pub fn portable_operator_recorder(
+        mut self,
+        recorder: Box<dyn crate::gpu::PortableOperatorRecorder>,
+    ) -> Self {
+        self.portable_operator_recorder = Some(recorder);
+        self
+    }
     pub fn finish(self, storage_size: usize, gpu_storage_size: u64) -> Result<RunTime, Error> {
         let (async_result_sender, async_result_receiver) = mpsc::channel();
         let vulkan = VulkanContext::new(gpu_storage_size, self.devices)?;
@@ -336,6 +347,7 @@ impl<'a> RunTimeBuilder<'a> {
             frame,
             max_parallel_tasks: self.max_parallel_tasks,
             max_requests_per_task: self.max_requests_per_task,
+            portable_operator_recorder: self.portable_operator_recorder,
         })
     }
 }
@@ -350,6 +362,7 @@ pub struct RunTime {
     frame: FrameNumber,
     max_parallel_tasks: usize,
     max_requests_per_task: usize,
+    portable_operator_recorder: Option<Box<dyn crate::gpu::PortableOperatorRecorder>>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -419,6 +432,7 @@ impl RunTime {
             storage: &self.ram,
             disk_cache: self.disk.as_ref(),
             device_contexts: self.vulkan.device_contexts(),
+            portable_operator_recorder: self.portable_operator_recorder.as_deref(),
             frame: self.frame,
             predicted_preview_tasks,
         };
@@ -496,6 +510,7 @@ struct ContextData<'cref, 'inv> {
     pub storage: &'cref ram::Storage,
     pub disk_cache: Option<&'cref disk::Storage>,
     device_contexts: &'cref BTreeMap<DeviceId, DeviceContext>,
+    portable_operator_recorder: Option<&'cref dyn crate::gpu::PortableOperatorRecorder>,
     frame: FrameNumber,
     predicted_preview_tasks: RefCell<Set<TaskId>>,
 }
@@ -528,6 +543,7 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
             completed_requests: &self.data.completed_requests,
             thread_pool: &self.data.thread_spawner,
             device_contexts: self.data.device_contexts,
+            portable_operator_recorder: self.data.portable_operator_recorder,
             current_task,
             current_op: self
                 .operator_info

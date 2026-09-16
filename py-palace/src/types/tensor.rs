@@ -885,9 +885,52 @@ impl TensorOperator {
         let size = Vector::<DDyn, _>::new(size).map(|s: ChunkSize| s.0);
         self.clone().map_core(
             |vol: palace_core::operators::tensor::TensorOperator<DDyn, DType>| {
+                // The portable page bridge admits lossless scalar tensors whose *complete*
+                // logical source fits one portable page; it can assemble several normal CPU
+                // chunks before extracting the requested output chunks. Larger tensors retain
+                // the established general Vulkan closure.
+                if vol.dtype().is_scalar()
+                    && vol.metadata.dimensions.raw().hmul() as usize
+                        <= palace_core::gpu::PortableTensorPage::MAX_WORDS
+                {
+                    let mut output_size = vol.metadata.clone();
+                    output_size.chunk_size = size
+                        .zip(&output_size.dimensions, |chunk, dimension| {
+                            chunk.apply(dimension)
+                        });
+                    match vol.dtype().scalar {
+                        ScalarType::U16 | ScalarType::U32 => {
+                            return palace_core::operators::rechunk::portable_rechunk_dynamic(
+                                vol,
+                                output_size,
+                            )
+                            .map_err(crate::map_err)
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(palace_core::operators::rechunk::rechunk(vol, size).into_dyn())
             },
         )
+    }
+
+    /// Bounded floor-nearest portable resample. Unlike `resample_transform`, this has no
+    /// arbitrary matrix or border mode, so selecting the portable contract cannot change that
+    /// method's established rounded transform semantics.
+    fn portable_resample_nearest(&self, output_size: PyTensorMetaData) -> PyResult<Self> {
+        if self.nd()? != output_size.dimensions.len() {
+            return Err(PyErr::new::<PyValueError, _>(format!(
+                "Expected output size of dim {}, but got {}",
+                self.nd()?,
+                output_size.dimensions.len()
+            )));
+        }
+        let output_size = output_size.into();
+        self.clone().map_core(|vol: CTensorOperator<DDyn, DType>| {
+            palace_core::operators::resample::portable_resample_dynamic(vol, output_size)
+                .map(|output| output.into_dyn().into())
+                .map_err(crate::map_err)
+        })
     }
     fn distribute_on_gpus(&self, devices: Vec<DeviceId>) -> Self {
         let t = match &self.inner {

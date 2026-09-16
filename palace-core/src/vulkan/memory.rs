@@ -15,7 +15,8 @@ use crate::{
     util::Map,
 };
 
-use super::{state::VulkanState, CmdBufferEpoch, DeviceContext};
+use super::{state::VulkanState, DeviceContext};
+use crate::gpu::{SubmissionEpoch, SubmissionTracker};
 
 // Since we are using a direct mapping of repr(c) structs to scalar layout glsl structs in a bunch
 // of places, we need to ensure that the vulkan/spirv rule* of size == align for scalars is true on
@@ -90,7 +91,7 @@ impl<R: VulkanState> Drop for TempRessource<'_, R> {
 
 #[derive(Default)]
 pub struct TempStates {
-    returns: RefCell<BTreeMap<CmdBufferEpoch, Vec<Box<dyn VulkanState>>>>,
+    returns: RefCell<BTreeMap<SubmissionEpoch, Vec<Box<dyn VulkanState>>>>,
 }
 
 impl TempStates {
@@ -100,7 +101,7 @@ impl TempStates {
     pub unsafe fn release(&self, device: &DeviceContext, state: impl VulkanState) {
         let mut returns = self.returns.borrow_mut();
         returns
-            .entry(device.current_epoch())
+            .entry(device.current_submission_epoch())
             .or_default()
             .push(Box::new(state));
     }
@@ -109,7 +110,7 @@ impl TempStates {
         let mut returns = self.returns.borrow_mut();
         while returns
             .first_key_value()
-            .map(|(epoch, _)| *epoch <= device.oldest_finished_epoch())
+            .map(|(epoch, _)| *epoch <= device.oldest_completed_submission_epoch())
             .unwrap_or(false)
         {
             let (_, allocs) = returns.pop_first().unwrap();

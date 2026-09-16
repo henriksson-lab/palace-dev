@@ -234,12 +234,19 @@ impl DType {
     }
 }
 
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pymethods)]
-#[cfg_attr(feature = "python", pymethods)]
 impl DType {
-    #[new]
     pub fn new(scalar: ScalarType, size: u32) -> Self {
         Self { scalar, size }
+    }
+}
+
+#[cfg(feature = "python")]
+#[pyo3::pymethods]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+impl DType {
+    #[new]
+    fn py_new(scalar: ScalarType, size: u32) -> Self {
+        Self::new(scalar, size)
     }
 
     fn __str__(&self) -> String {

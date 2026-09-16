@@ -10,5 +10,6 @@ itertools = "0.13.0"
 palace-core = { path = "../palace-core" }
 id = { path = "../id" }
 serde_json = "1.0.127"
+serde = { version = "1.0", features = ["derive"] }
 zarrs = { version = "0.19.2", default-features = false, features=["zstd", "filesystem"] }
 zip = "3.0.0"

@@ -1,12 +1,11 @@
 use std::alloc::Layout;
 
-use ash::vk;
-
 use super::tensor::{EmbeddedTensorOperator, LODTensorOperator, TensorOperator};
 use crate::{
     array::{ChunkIndex, TensorEmbeddingData, TensorMetaData},
     dim::{DynDimension, LargerDim, D1, D3},
     dtypes::{DType, ScalarType, StaticElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     task::OpaqueTaskContext,
@@ -74,10 +73,8 @@ pub fn rasterize_seed_points<D: DynDimension + LargerDim>(
                     },
                 )?;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 let points_fg_chunk = if points_fg.metadata.num_chunks() > 0 {
                     Some(
@@ -141,10 +138,7 @@ pub fn rasterize_seed_points<D: DynDimension + LargerDim>(
                 unsafe {
                     out_chunk.initialized(
                         *ctx,
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_WRITE,
-                        },
+                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
                     )
                 };
 
@@ -185,14 +179,11 @@ async fn download<'a, 'b, T: crate::storage::Element + Default>(
     device: &DeviceContext,
     x: &impl AsBufferDescriptor,
 ) -> Vec<T> {
-    let src = SrcBarrierInfo {
-        stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-        access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-    };
-    let dst = DstBarrierInfo {
-        stage: vk::PipelineStageFlags2::TRANSFER,
-        access: vk::AccessFlags2::TRANSFER_READ,
-    };
+    let src = SrcBarrierInfo::from_semantics(
+        Stage::ALL_COMMANDS,
+        Access::MEMORY_READ | Access::MEMORY_WRITE,
+    );
+    let dst = DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ);
     ctx.submit(device.barrier(src, dst)).await;
 
     let info = x.gen_buffer_info();

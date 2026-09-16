@@ -5,6 +5,7 @@ edition = "2021"
 license = "MPL-2.0"
 
 [dependencies]
+ash = "0.38"
 palace-core = { path = "../palace-core" }
 id = { path = "../id" }
 png = "0.17.7"

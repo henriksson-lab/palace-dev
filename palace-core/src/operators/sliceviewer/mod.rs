@@ -2,18 +2,18 @@ use std::alloc::Layout;
 
 use ash::vk;
 use id::Identify;
+#[cfg(feature = "python")]
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::tensor::{EmbeddedTensorOperator, FrameOperator, LODTensorOperator, LODVolumeOperator};
 
 use crate::{
-    array::{
-        ImageMetaData, PyTensorEmbeddingData, PyTensorMetaData, VolumeEmbeddingData, VolumeMetaData,
-    },
+    array::{ImageMetaData, VolumeEmbeddingData, VolumeMetaData},
     chunk_utils::{FeedbackTableElement, RequestTable, RequestTableResult, UseTable},
     data::{GlobalCoordinate, Matrix, Vector},
     dim::*,
     dtypes::{DType, ElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OpaqueOperator, OperatorDescriptor},
     operators::tensor::TensorOperator,
@@ -31,17 +31,28 @@ use crate::{
 };
 
 #[cfg(feature = "python")]
+use crate::array::{PyTensorEmbeddingData, PyTensorMetaData};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 #[derive(Clone, state_link::State)]
 #[cfg_attr(feature = "python", gen_stub_pyclass)]
 #[cfg_attr(feature = "python", pyclass)]
 pub struct SliceviewState {
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub depth: f32,
+    #[cfg(not(feature = "python"))]
+    pub depth: f32,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub offset: Vector<D2, f32>,
+    #[cfg(not(feature = "python"))]
+    pub offset: Vector<D2, f32>,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
+    pub zoom_level: f32,
+    #[cfg(not(feature = "python"))]
     pub zoom_level: f32,
     pub dim: u32,
     pub dim_spacing: f32,
@@ -85,8 +96,27 @@ impl SliceviewState {
     }
 }
 
-#[cfg_attr(feature = "python", gen_stub_pymethods)]
-#[cfg_attr(feature = "python", pymethods)]
+impl SliceviewState {
+    pub fn drag(&mut self, delta: Vector<D2, f32>) {
+        self.offset = self.offset + delta;
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        self.depth = (self.depth + delta as f32 * self.dim_spacing).clamp(0.0, self.dim_end);
+    }
+
+    pub fn zoom(&mut self, delta: f32, on: Vector<D2, f32>) {
+        let zoom_change = (-delta * 0.05).exp(); //TODO: not entirely happy about the magic
+                                                 //constant here...
+        self.zoom_level *= zoom_change;
+
+        self.offset = (self.offset - on) / Vector::fill(zoom_change) + on;
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+#[gen_stub_pymethods]
 impl SliceviewState {
     #[staticmethod]
     #[pyo3(name = "for_volume")]
@@ -104,22 +134,6 @@ impl SliceviewState {
 
     fn store(&self, py: pyo3::Python, store: &::state_link::py::Store) -> pyo3::PyObject {
         self.store_py(py, store)
-    }
-
-    pub fn drag(&mut self, delta: Vector<D2, f32>) {
-        self.offset = self.offset + delta;
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.depth = (self.depth + delta as f32 * self.dim_spacing).clamp(0.0, self.dim_end);
-    }
-
-    pub fn zoom(&mut self, delta: f32, on: Vector<D2, f32>) {
-        let zoom_change = (-delta * 0.05).exp(); //TODO: not entirely happy about the magic
-                                                 //constant here...
-        self.zoom_level *= zoom_change;
-
-        self.offset = (self.offset - on) / Vector::fill(zoom_change) + on;
     }
 
     #[pyo3(name = "projection_mat")]
@@ -361,10 +375,8 @@ pub fn render_slice<E: ElementType>(
             async move {
                 let device = ctx.preferred_device(loc);
 
-                let dst_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let dst_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 let m_out = result_metadata;
                 let emd_0 = input.levels[0].embedding_data;
@@ -375,7 +387,10 @@ pub fn render_slice<E: ElementType>(
                 let (level_num, level) = select_level(
                     &input,
                     transform_rw,
-                    &[[0.0, 0.0, 1.0].into(), [0.0, 1.0, 0.0].into()],
+                    &[
+                        [0.0_f32, 0.0_f32, 1.0_f32].into(),
+                        [0.0_f32, 1.0_f32, 0.0_f32].into(),
+                    ],
                     **config,
                 );
                 let const_brick_table =
@@ -532,14 +547,8 @@ pub fn render_slice<E: ElementType>(
                 let timed_out = loop {
                     // Make requests visible
                     ctx.submit(device.barrier(
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_WRITE,
-                        },
-                        DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::TRANSFER,
-                            access: vk::AccessFlags2::TRANSFER_READ,
-                        },
+                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
+                        DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
                     ))
                     .await;
 
@@ -565,16 +574,14 @@ pub fn render_slice<E: ElementType>(
                     // Make writes to the request table, use table and page table visible
                     // (including initialization)
                     ctx.submit(device.barrier(
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER
-                                | vk::PipelineStageFlags2::TRANSFER,
-                            access: vk::AccessFlags2::SHADER_WRITE
-                                | vk::AccessFlags2::TRANSFER_WRITE,
-                        },
-                        DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                        },
+                        SrcBarrierInfo::from_semantics(
+                            Stage::COMPUTE_SHADER | Stage::TRANSFER,
+                            Access::SHADER_WRITE | Access::TRANSFER_WRITE,
+                        ),
+                        DstBarrierInfo::from_semantics(
+                            Stage::COMPUTE_SHADER,
+                            Access::SHADER_READ | Access::SHADER_WRITE,
+                        ),
                     ))
                     .await;
 
@@ -624,10 +631,8 @@ pub fn render_slice<E: ElementType>(
                     }
                 };
 
-                let src_info = SrcBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_WRITE,
-                };
+                let src_info =
+                    SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE);
                 if timed_out {
                     unsafe {
                         gpu_brick_out.initialized_version(*ctx, src_info, DataVersionType::Preview)

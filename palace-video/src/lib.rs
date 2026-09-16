@@ -8,18 +8,18 @@ use std::{
 use futures::StreamExt;
 use id::Identify;
 use palace_core::{
+    Error,
     array::TensorMetaData,
     dim::D3,
     dtypes::StaticElementType,
     operator::{DataParam, OperatorDescriptor},
     operators::tensor::TensorOperator,
     vec::Vector,
-    Error,
 };
 use video_rs::{
-    decode::DecoderSplit,
-    ffmpeg::ffi::{av_image_copy_to_buffer, av_seek_frame, AVPixelFormat, AVSEEK_FLAG_BACKWARD},
     Decoder, Location, Reader,
+    decode::DecoderSplit,
+    ffmpeg::ffi::{AVPixelFormat, AVSEEK_FLAG_BACKWARD, av_image_copy_to_buffer, av_seek_frame},
 };
 
 #[derive(Clone)]

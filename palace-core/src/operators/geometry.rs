@@ -1,8 +1,7 @@
-use ash::vk;
-
 use crate::{
     dim::{DynDimension, D1},
     dtypes::{DType, ScalarType},
+    gpu::{Access, Stage},
     mat::Matrix,
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
@@ -57,10 +56,10 @@ pub fn transform<D: DynDimension>(
                 let _ = ctx
                     .run_unordered(positions.into_iter().map(move |pos| {
                         async move {
-                            let read_info = DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_READ,
-                            };
+                            let read_info = DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ,
+                            );
                             let points_chunk = ctx
                                 .submit(points.chunks.request_gpu(device.id, pos, read_info))
                                 .await;
@@ -88,10 +87,10 @@ pub fn transform<D: DynDimension>(
                             unsafe {
                                 out_chunk.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }

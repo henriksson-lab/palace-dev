@@ -21,6 +21,7 @@ use gpu_allocator::{vulkan::AllocationScheme, AllocatorReport};
 use crate::{
     array::ChunkIndex,
     dtypes::ElementType,
+    gpu::{Access, Stage, SubmissionEpoch, SubmissionTracker},
     operator::{DataDescriptor, DataId, OperatorDescriptor, OperatorId},
     runtime::FrameNumber,
     task::{AllocationId, AllocationRequest, OpaqueTaskContext, Request, RequestType},
@@ -30,7 +31,7 @@ use crate::{
         pipeline::{ComputePipelineBuilder, DescriptorConfig},
         shader::Shader,
         state::VulkanState,
-        CmdBufferEpoch, CommandBuffer, DeviceContext, DeviceId, DstBarrierInfo, SrcBarrierInfo,
+        CommandBuffer, DeviceContext, DeviceId, DstBarrierInfo, SrcBarrierInfo,
     },
 };
 
@@ -121,7 +122,7 @@ impl BarrierManager {
 #[derive(Debug, Eq, PartialEq)]
 enum AccessState {
     Some(usize),
-    None(Option<LRUIndex>, CmdBufferEpoch),
+    None(Option<LRUIndex>, SubmissionEpoch),
 }
 
 #[derive(Debug)]
@@ -212,7 +213,7 @@ fn dec_access<T: Clone>(
             } else {
                 None
             };
-            AccessState::None(lru_id, device.current_epoch())
+            AccessState::None(lru_id, device.current_submission_epoch())
         }
         AccessState::Some(n) => AccessState::Some(n - 1),
         AccessState::None(..) => {
@@ -702,7 +703,7 @@ impl PageTableReleaseBatcher {
 #[derive(Default)]
 struct PageTablePageCache {
     available: RefCell<Vec<Allocation>>,
-    returned: RefCell<BTreeMap<CmdBufferEpoch, Vec<Allocation>>>,
+    returned: RefCell<BTreeMap<SubmissionEpoch, Vec<Allocation>>>,
 }
 
 impl PageTablePageCache {
@@ -710,7 +711,7 @@ impl PageTablePageCache {
         {
             let mut returned = self.returned.borrow_mut();
             returned
-                .entry(device.current_epoch())
+                .entry(device.current_submission_epoch())
                 .or_default()
                 .push(alloc);
         }
@@ -724,7 +725,7 @@ impl PageTablePageCache {
     }
 
     pub fn try_reclaim_returned(&self, device: &DeviceContext) {
-        let current_epoch = device.current_epoch();
+        let current_epoch = device.current_submission_epoch();
         let mut returned = self.returned.borrow_mut();
         let mut available = self.available.borrow_mut();
         device.with_cmd_buffer(|cmd| {
@@ -915,14 +916,11 @@ impl<'a> PageTableHandle<'a> {
         });
 
         ctx.submit(self.device.barrier(
-            SrcBarrierInfo {
-                stage: vk::PipelineStageFlags2::TRANSFER,
-                access: vk::AccessFlags2::TRANSFER_WRITE,
-            },
-            DstBarrierInfo {
-                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            },
+            SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+            DstBarrierInfo::from_semantics(
+                Stage::COMPUTE_SHADER,
+                Access::SHADER_READ | Access::SHADER_WRITE,
+            ),
         ))
         .await;
 
@@ -972,14 +970,11 @@ impl<'a> PageTableHandle<'a> {
         }
 
         ctx.submit(self.device.barrier(
-            SrcBarrierInfo {
-                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            },
-            DstBarrierInfo {
-                stage: vk::PipelineStageFlags2::TRANSFER,
-                access: vk::AccessFlags2::TRANSFER_READ,
-            },
+            SrcBarrierInfo::from_semantics(
+                Stage::COMPUTE_SHADER,
+                Access::SHADER_READ | Access::SHADER_WRITE,
+            ),
+            DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
         ))
         .await;
 
@@ -1060,7 +1055,7 @@ type PageTableLRU = super::LRUManagerInner<(OperatorId, BufferAddress)>;
 pub struct Storage {
     data_index: RefCell<Map<DataId, Entry>>,
     old_preview_data_index: RefCell<
-        Map<DataId, BTreeMap<FrameNumber, (StorageEntryState, Option<LRUIndex>, CmdBufferEpoch)>>,
+        Map<DataId, BTreeMap<FrameNumber, (StorageEntryState, Option<LRUIndex>, SubmissionEpoch)>>,
     >,
     page_table_index: RefCell<Map<OperatorId, PageTableState>>,
     page_table_pages: RefCell<Map<BufferAddress, PageTableChild>>,
@@ -1102,7 +1097,7 @@ impl Storage {
         #[allow(unused)] //For some reason the Debug does not silence unused warnings
         enum AccessStatePrint {
             Some(usize),
-            None(Option<LRUIndex>, CmdBufferEpoch),
+            None(Option<LRUIndex>, SubmissionEpoch),
         }
 
         let report = self.allocator.generate_report();
@@ -1330,7 +1325,7 @@ impl Storage {
                                 (None, epoch)
                             };
 
-                        if !device.cmd_buffer_completed(epoch) {
+                        if !device.submission_completed(epoch) {
                             // All following LRU items will have the same or a later epoch so cannot be deleted
                             // either
                             break;
@@ -1371,7 +1366,7 @@ impl Storage {
                             panic!("Should not be in LRU list");
                         };
 
-                        if !device.cmd_buffer_completed(f) {
+                        if !device.submission_completed(f) {
                             // All following LRU items will have the same or a later epoch so cannot be deleted
                             // either
                             break;
@@ -1772,14 +1767,11 @@ impl Storage {
             };
             self.barrier_manager.issue(
                 cmd,
-                SrcBarrierInfo {
-                    stage: vk::PipelineStageFlags2::TRANSFER,
-                    access: vk::AccessFlags2::TRANSFER_WRITE,
-                },
-                DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                    access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                },
+                SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+                DstBarrierInfo::from_semantics(
+                    Stage::ALL_COMMANDS,
+                    Access::MEMORY_READ | Access::MEMORY_WRITE,
+                ),
             )
         });
 
@@ -1892,10 +1884,8 @@ impl Storage {
                             );
                         });
 
-                        let src = SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::TRANSFER,
-                            access: vk::AccessFlags2::TRANSFER_WRITE,
-                        };
+                        let src =
+                            SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE);
 
                         let visibility = Visibility {
                             src,

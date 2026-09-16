@@ -16,6 +16,7 @@ members = [
     "id-derive",
     "state-link",
     "state-link-derive", "palace-zarr", "convert", "palace-png", "palace-video",
+    "palace-frame", "palace-wgpu", "palace-wgpu-spike", "palace-shader-spike", "demo-headless-frame",
 ]
 
 resolver = "2"

@@ -10,6 +10,7 @@ use crate::{
     array::{ChunkIndex, TensorMetaData},
     dim::{DynDimension, LargerDim},
     dtypes::StaticElementType,
+    gpu::{Access, Stage},
     operator::{op_descriptor, DataParam, Operator, OperatorDescriptor},
     operators::tensor::TensorOperator,
     storage::gpu::{Allocation, ReadHandle},
@@ -46,10 +47,7 @@ pub async fn random_walker_on_chunk<'req, 'inv, D: DynDimension>(
         .into());
     }
 
-    let read_info = DstBarrierInfo {
-        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-        access: vk::AccessFlags2::SHADER_READ,
-    };
+    let read_info = DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
     let init_values = if let Some(init_values) = init_values {
         Some(
             ctx.submit(init_values.request_gpu(device.id, pos, read_info))
@@ -98,14 +96,14 @@ pub async fn random_walker_on_chunk<'req, 'inv, D: DynDimension>(
         //TODO: Try to reduce barriers here. We have one in init_weights already
         //Make result and weights initialization visible
         ctx.submit(device.barrier(
-            SrcBarrierInfo {
-                stage: vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE,
-            },
-            DstBarrierInfo {
-                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            },
+            SrcBarrierInfo::from_semantics(
+                Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                Access::TRANSFER_WRITE | Access::SHADER_WRITE,
+            ),
+            DstBarrierInfo::from_semantics(
+                Stage::COMPUTE_SHADER,
+                Access::SHADER_READ | Access::SHADER_WRITE,
+            ),
         ))
         .await;
 
@@ -145,10 +143,7 @@ pub async fn random_walker_on_chunk<'req, 'inv, D: DynDimension>(
     unsafe {
         out_chunk.initialized(
             *ctx,
-            SrcBarrierInfo {
-                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::SHADER_WRITE,
-            },
+            SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
         )
     };
 
@@ -172,10 +167,8 @@ pub fn random_walker_single_chunk<D: DynDimension + LargerDim>(
         move |ctx, _pos, loc, (weights, seeds, cfg)| {
             async move {
                 let device = ctx.preferred_device(loc);
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
                 let metadata = seeds.metadata.clone();
                 let pos = ChunkIndex(0);
                 let seeds = ctx
@@ -315,14 +308,14 @@ async fn tensor_to_rows_table<'a, 'req, 'inv, D: DynDimension>(
     let mut s = pipeline_init.local_size().x();
     while (s as usize) < tensor_elements_mem {
         ctx.submit(device.barrier(
-            SrcBarrierInfo {
-                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            },
-            DstBarrierInfo {
-                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            },
+            SrcBarrierInfo::from_semantics(
+                Stage::COMPUTE_SHADER,
+                Access::SHADER_READ | Access::SHADER_WRITE,
+            ),
+            DstBarrierInfo::from_semantics(
+                Stage::COMPUTE_SHADER,
+                Access::SHADER_READ | Access::SHADER_WRITE,
+            ),
         ))
         .await;
 
@@ -342,14 +335,14 @@ async fn tensor_to_rows_table<'a, 'req, 'inv, D: DynDimension>(
     }
 
     ctx.submit(device.barrier(
-        SrcBarrierInfo {
-            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        },
-        DstBarrierInfo {
-            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        },
+        SrcBarrierInfo::from_semantics(
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        ),
+        DstBarrierInfo::from_semantics(
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        ),
     ))
     .await;
 
@@ -372,16 +365,14 @@ async fn tensor_to_rows_table<'a, 'req, 'inv, D: DynDimension>(
     //dbg!(&download::<u32>(ctx, device, &*table).await[..]);
 
     ctx.submit(device.barrier(
-        SrcBarrierInfo {
-            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        },
-        DstBarrierInfo {
-            stage: vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            access: vk::AccessFlags2::SHADER_READ
-                | vk::AccessFlags2::SHADER_WRITE
-                | vk::AccessFlags2::TRANSFER_READ,
-        },
+        SrcBarrierInfo::from_semantics(
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        ),
+        DstBarrierInfo::from_semantics(
+            Stage::TRANSFER | Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE | Access::TRANSFER_READ,
+        ),
     ))
     .await;
 
@@ -512,14 +503,11 @@ async fn mat_setup<'req, 'inv, D: DynDimension>(
     });
 
     ctx.submit(device.barrier(
-        SrcBarrierInfo {
-            stage: vk::PipelineStageFlags2::TRANSFER,
-            access: vk::AccessFlags2::TRANSFER_WRITE,
-        },
-        DstBarrierInfo {
-            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-        },
+        SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+        DstBarrierInfo::from_semantics(
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        ),
     ))
     .await;
 
@@ -591,14 +579,14 @@ async fn conjugate_gradient<'req, 'inv>(
 ) -> Result<usize, crate::Error> {
     let num_rows = vec.size as usize / std::mem::size_of::<f32>();
 
-    let srw_src = SrcBarrierInfo {
-        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-        access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-    };
-    let srw_dst = DstBarrierInfo {
-        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-        access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-    };
+    let srw_src = SrcBarrierInfo::from_semantics(
+        Stage::COMPUTE_SHADER,
+        Access::SHADER_READ | Access::SHADER_WRITE,
+    );
+    let srw_dst = DstBarrierInfo::from_semantics(
+        Stage::COMPUTE_SHADER,
+        Access::SHADER_READ | Access::SHADER_WRITE,
+    );
 
     //TODO
     let flags = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -684,10 +672,7 @@ async fn conjugate_gradient<'req, 'inv>(
             // Make u (i.e., o_n) visible
             ctx.submit(device.barrier(
                 srw_src,
-                DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::TRANSFER,
-                    access: vk::AccessFlags2::TRANSFER_READ,
-                },
+                DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
             ))
             .await;
 
@@ -910,14 +895,14 @@ impl<'a> DotProductFinish<'a> {
 
         while stride < num_values {
             ctx.submit(self.device.barrier(
-                SrcBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                },
-                DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                },
+                SrcBarrierInfo::from_semantics(
+                    Stage::COMPUTE_SHADER,
+                    Access::SHADER_READ | Access::SHADER_WRITE,
+                ),
+                DstBarrierInfo::from_semantics(
+                    Stage::COMPUTE_SHADER,
+                    Access::SHADER_READ | Access::SHADER_WRITE,
+                ),
             ))
             .await;
 

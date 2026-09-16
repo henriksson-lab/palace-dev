@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use palace_core::{
     dim::{DDyn, DynDimension},
@@ -37,6 +37,154 @@ impl Hints {
     pub fn rechunk(mut self, rechunk: bool) -> Self {
         self.rechunk = rechunk;
         self
+    }
+}
+
+/// A runtime-registered TensorOperator source.
+///
+/// Palace sources remain operators, rather than a second chunk-source abstraction: a provider
+/// receives the opaque specification and returns the same single-level or LOD TensorOperator as
+/// the built-in filesystem dispatch. Applications retain responsibility for authorizing remote
+/// specifications and credentials before invoking a registered provider.
+pub trait TensorSource: Send + Sync {
+    /// Whether this source owns `spec`. Registries select the first matching source in
+    /// registration order, allowing an application to put a more-specific source first.
+    fn accepts(&self, spec: &str) -> bool;
+
+    fn open_single(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<EmbeddedTensorOperator<DDyn, DType>, Box<dyn std::error::Error>>;
+
+    fn open_lod(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<LODTensorOperator<DDyn, DType>, Box<dyn std::error::Error>>;
+}
+
+/// Runtime source dispatch for URL/spec-based application providers.
+///
+/// [`SourceRegistry::with_local_paths`] retains the historical filename-extension dispatch for
+/// local paths. A bare registry is intentionally empty: accepting an arbitrary URL is an
+/// application policy decision, not an implicit capability granted by Palace.
+#[derive(Default)]
+pub struct SourceRegistry {
+    sources: Vec<Arc<dyn TensorSource>>,
+}
+
+impl SourceRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_local_paths() -> Self {
+        let mut registry = Self::new();
+        registry.register(Arc::new(LocalPathSource));
+        registry
+    }
+
+    pub fn register(&mut self, source: Arc<dyn TensorSource>) {
+        self.sources.push(source);
+    }
+
+    pub fn open_single(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<EmbeddedTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+        self.source_for(spec)?.open_single(spec, hints)
+    }
+
+    pub fn open(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<EmbeddedTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+        let source = self.source_for(spec)?;
+        match source.open_single(spec, hints.clone()) {
+            Ok(operator) => Ok(operator),
+            Err(single_error) => source
+                .open_lod(spec, hints)
+                .map_err(|_| single_error)
+                .map(|lod| lod.levels[0].clone()),
+        }
+    }
+
+    pub fn open_lod(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<LODTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+        self.source_for(spec)?.open_lod(spec, hints)
+    }
+
+    pub fn open_or_create_lod(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<(LODTensorOperator<DDyn, DType>, LodOrigin), Box<dyn std::error::Error>> {
+        let source = self.source_for(spec)?;
+        if let Ok(mut volume) = source.open_lod(spec, hints.clone()) {
+            if hints.rechunk {
+                if let Some(chunk_size) = hints.chunk_size {
+                    volume = volume.map(|level| {
+                        level.map_inner(|tensor| rechunk(tensor, chunk_size.clone()).into_dyn())
+                    });
+                } else {
+                    return Err("rechunk hint is set, but no chunk_size specified".into());
+                }
+            }
+            return Ok((volume, LodOrigin::Existing));
+        }
+
+        let mut volume = self.open(spec, hints.clone())?.into_dyn();
+        if hints.rechunk {
+            if let Some(chunk_size) = hints.chunk_size {
+                volume = volume.map_inner(|tensor| rechunk(tensor, chunk_size).into_dyn());
+            } else {
+                return Err("rechunk hint is set, but no chunk_size specified".into());
+            }
+        }
+        let steps = hints.lod_downsample_steps.unwrap_or_else(|| {
+            Vector::fill_with_len(DownsampleStep::Synchronized(2.0), volume.dim().n())
+        });
+        Ok((
+            palace_core::operators::resample::create_lod(volume, steps).into(),
+            LodOrigin::Dynamic,
+        ))
+    }
+
+    fn source_for(&self, spec: &str) -> Result<&Arc<dyn TensorSource>, Box<dyn std::error::Error>> {
+        self.sources
+            .iter()
+            .find(|source| source.accepts(spec))
+            .ok_or_else(|| format!("No registered tensor source accepts {spec:?}").into())
+    }
+}
+
+struct LocalPathSource;
+
+impl TensorSource for LocalPathSource {
+    fn accepts(&self, spec: &str) -> bool {
+        !spec.contains("://")
+    }
+
+    fn open_single(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<EmbeddedTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+        open_single_level(PathBuf::from(spec), hints)
+    }
+
+    fn open_lod(
+        &self,
+        spec: &str,
+        hints: Hints,
+    ) -> Result<LODTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+        open_lod(PathBuf::from(spec), hints)
     }
 }
 
@@ -167,4 +315,49 @@ pub fn open_or_create_lod(
             palace_core::operators::resample::create_lod(vol, steps);
         (vol.into(), LodOrigin::Dynamic)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PrefixSource(&'static str);
+
+    impl TensorSource for PrefixSource {
+        fn accepts(&self, spec: &str) -> bool {
+            spec.starts_with(self.0)
+        }
+
+        fn open_single(
+            &self,
+            _: &str,
+            _: Hints,
+        ) -> Result<EmbeddedTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+            panic!("selection test never opens a source")
+        }
+
+        fn open_lod(
+            &self,
+            _: &str,
+            _: Hints,
+        ) -> Result<LODTensorOperator<DDyn, DType>, Box<dyn std::error::Error>> {
+            panic!("selection test never opens a source")
+        }
+    }
+
+    #[test]
+    fn registry_selects_registered_specs_without_granting_unknown_urls() {
+        let mut registry = SourceRegistry::new();
+        registry.register(Arc::new(PrefixSource("https://allowed.example/")));
+        registry.register(Arc::new(PrefixSource("https://")));
+
+        let selected = registry
+            .source_for("https://allowed.example/study.zarr")
+            .unwrap();
+        assert!(selected.accepts("https://allowed.example/study.zarr"));
+        assert!(registry.source_for("s3://bucket/study.zarr").is_err());
+        assert!(SourceRegistry::with_local_paths()
+            .source_for("/data/study.zarr")
+            .is_ok());
+    }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "palace-wgpu"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Bounded portable WGPU recorder for Palace operators"
+
+[dependencies]
+palace-core = { path = "../palace-core", default-features = false }
+wgpu = "30"
+

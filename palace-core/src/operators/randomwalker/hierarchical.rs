@@ -13,6 +13,7 @@ use crate::{
     data::GlobalCoordinate,
     dim::{DynDimension, LargerDim, D1},
     dtypes::{DType, ScalarType, StaticElementType},
+    gpu::{Access, Stage},
     jit::jit,
     op_descriptor,
     operator::{DataParam, OpaqueOperator, Operator, OperatorDescriptor, OperatorNetworkNode},
@@ -229,10 +230,10 @@ fn expand<D: DynDimension>(
                                     input.chunks.request_gpu(
                                         device.id,
                                         m_in.chunk_index(pos),
-                                        DstBarrierInfo {
-                                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                            access: vk::AccessFlags2::SHADER_READ,
-                                        },
+                                        DstBarrierInfo::from_semantics(
+                                            Stage::COMPUTE_SHADER,
+                                            Access::SHADER_READ,
+                                        ),
                                     )
                                 })))
                                 .await;
@@ -253,15 +254,14 @@ fn expand<D: DynDimension>(
                             //});
 
                             //ctx.submit(device.barrier(
-                            //    SrcBarrierInfo {
-                            //        stage: vk::PipelineStageFlags2::TRANSFER,
-                            //        access: vk::AccessFlags2::TRANSFER_WRITE,
-                            //    },
-                            //    DstBarrierInfo {
-                            //        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            //        access: vk::AccessFlags2::SHADER_READ
-                            //            | vk::AccessFlags2::SHADER_WRITE,
-                            //    },
+                            //    SrcBarrierInfo::from_semantics(
+                            //        Stage::TRANSFER,
+                            //        Access::TRANSFER_WRITE,
+                            //    ),
+                            //    DstBarrierInfo::from_semantics(
+                            //        Stage::COMPUTE_SHADER,
+                            //        Access::SHADER_READ | Access::SHADER_WRITE,
+                            //    ),
                             //))
                             //.await;
 
@@ -299,10 +299,10 @@ fn expand<D: DynDimension>(
                             unsafe {
                                 gpu_chunk_out.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }
@@ -391,10 +391,8 @@ fn run_rw<D: DynDimension + LargerDim>(
 
                 let push_constants = &push_constants;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
                 let points_fg_chunk = if points_fg.metadata.num_chunks() > 0 {
                     Some(
                         ctx.submit(points_fg.chunks.request_gpu(
@@ -470,10 +468,10 @@ fn run_rw<D: DynDimension + LargerDim>(
                                 upper_result.chunks.request_gpu(
                                     device.id,
                                     upper_metadata.chunk_index(pos),
-                                    DstBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_READ,
-                                    },
+                                    DstBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_READ,
+                                    ),
                                 )
                             })))
                             .await;
@@ -521,24 +519,18 @@ fn run_rw<D: DynDimension + LargerDim>(
                                 *ctx,
                                 device,
                                 upper_result.chunks.operator_descriptor(),
-                                DstBarrierInfo {
-                                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                    access: vk::AccessFlags2::SHADER_READ,
-                                },
+                                DstBarrierInfo::from_semantics(
+                                    Stage::COMPUTE_SHADER,
+                                    Access::SHADER_READ,
+                                ),
                             )
                             .await;
                         let page_table_addr = page_table.root();
 
                         // Make page_table initialization visible
                         ctx.submit(device.barrier(
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::TRANSFER_WRITE,
-                            },
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::TRANSFER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+                            DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
                         ))
                         .await;
 
@@ -557,14 +549,11 @@ fn run_rw<D: DynDimension + LargerDim>(
 
                         // Make writes to the index visible
                         ctx.submit(device.barrier(
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::TRANSFER_WRITE,
-                            },
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_READ,
-                            },
+                            SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ,
+                            ),
                         ))
                         .await;
 
@@ -609,16 +598,14 @@ fn run_rw<D: DynDimension + LargerDim>(
 
                         // Make seeds buffer writes visible
                         ctx.submit(device.barrier(
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER
-                                    | vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::SHADER_READ
-                                    | vk::AccessFlags2::TRANSFER_READ,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER | Stage::TRANSFER,
+                                Access::SHADER_READ | Access::TRANSFER_READ,
+                            ),
                         ))
                         .await;
 
@@ -643,10 +630,10 @@ fn run_rw<D: DynDimension + LargerDim>(
                             min > 0.5 + dt || max < 0.5 - dt || max - min < HOMOGENEITY_THRESHOLD;
 
                         if skip {
-                            let access_info = DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::TRANSFER_READ,
-                            };
+                            let access_info = DstBarrierInfo::from_semantics(
+                                Stage::TRANSFER,
+                                Access::TRANSFER_READ,
+                            );
                             let inplace_res = ctx
                                 .submit(init_values.inner.request_inplace_gpu(
                                     device.id,
@@ -677,10 +664,10 @@ fn run_rw<D: DynDimension + LargerDim>(
                             unsafe {
                                 inplace_res.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::TRANSFER,
-                                        access: vk::AccessFlags2::TRANSFER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::TRANSFER,
+                                        Access::TRANSFER_WRITE,
+                                    ),
                                 )
                             };
                             Ok(())
@@ -761,10 +748,10 @@ fn shrink<D: DynDimension>(
                                 .submit(input.inner.request_gpu(
                                     device.id,
                                     pos,
-                                    DstBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_READ,
-                                    },
+                                    DstBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_READ,
+                                    ),
                                 ))
                                 .await;
 
@@ -790,10 +777,10 @@ fn shrink<D: DynDimension>(
                             unsafe {
                                 gpu_chunk_out.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }

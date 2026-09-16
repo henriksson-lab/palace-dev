@@ -4,6 +4,7 @@ mod zip_writer;
 use futures::StreamExt;
 use id::{Id, Identify};
 use itertools::Itertools;
+use serde::Deserialize;
 use std::{
     mem::MaybeUninit,
     path::{Path, PathBuf},
@@ -32,11 +33,42 @@ use palace_core::{
 use zarrs::{
     array::{codec::ZstdCodec, Array, ArrayBuilder, ArrayError, DataType, FillValue},
     filesystem::FilesystemStore,
-    node::{Node, NodePath},
+    node::{Node, NodeMetadata, NodePath},
     storage::{ListableStorageTraits, ReadableStorageTraits, WritableStorageTraits},
 };
 
 const SPACING_KEY: &str = "spacing_us";
+
+/// Minimal NGFF 0.3/0.4 discovery model. Palace deliberately keeps this narrower than a full
+/// OME-NGFF scene model: it only needs the declared pyramid paths and physical per-level scale
+/// to select source arrays without guessing from hierarchy names.
+#[derive(Deserialize)]
+struct NgffAttributes {
+    #[serde(default)]
+    multiscales: Vec<NgffMultiscale>,
+}
+
+#[derive(Deserialize)]
+struct NgffMultiscale {
+    #[serde(default)]
+    datasets: Vec<NgffDataset>,
+}
+
+#[derive(Deserialize)]
+struct NgffDataset {
+    path: String,
+    #[serde(default, rename = "coordinateTransformations")]
+    coordinate_transformations: Vec<NgffCoordinateTransformation>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum NgffCoordinateTransformation {
+    #[serde(rename = "scale")]
+    Scale { scale: Vec<f32> },
+    #[serde(other)]
+    Other,
+}
 
 fn dtype_zarr_to_palace(d: &DataType) -> Result<DType, Error> {
     Ok(DType::scalar(match d {
@@ -143,7 +175,27 @@ pub fn open_lod(
 ) -> Result<LODTensorOperator<DDyn, DType>, Error> {
     let store = open_storage_for_read(&path)?;
     let mut leafs = Vec::new();
-    let root = Node::open(&store, "/").unwrap();
+    // A valid Palace single-array store has metadata only at `/array`, not necessarily at the
+    // root. Return that ordinary discovery failure so `palace_io::open_or_create_lod` can fall
+    // back to its single-array path instead of aborting the process.
+    let root = Node::open(&store, "/")?;
+    if let Some(datasets) = ngff_datasets(root.metadata()) {
+        let mut levels = Vec::with_capacity(datasets.len());
+        for dataset in datasets {
+            let location = ngff_array_location(&dataset.path)?;
+            let array = Array::open(Arc::clone(&store), &location)?;
+            let spacing = dataset
+                .coordinate_transformations
+                .iter()
+                .find_map(|transform| match transform {
+                    NgffCoordinateTransformation::Scale { scale } => Some(scale.clone()),
+                    NgffCoordinateTransformation::Other => None,
+                });
+            let state = ZarrSourceState::from_array_with_spacing(path.clone(), array, spacing)?;
+            levels.push(state.operate());
+        }
+        return sort_lod_levels(levels);
+    }
     collect_leafs(&root, &mut leafs);
     let level_array_keys = leafs
         .into_iter()
@@ -160,6 +212,12 @@ pub fn open_lod(
         levels.push(state.operate());
     }
 
+    sort_lod_levels(levels)
+}
+
+fn sort_lod_levels(
+    mut levels: Vec<EmbeddedTensorOperator<DDyn, DType>>,
+) -> Result<LODTensorOperator<DDyn, DType>, Error> {
     levels.sort_by(|l, r| {
         l.embedding_data
             .spacing
@@ -174,8 +232,43 @@ pub fn open_lod(
     Ok(LODTensorOperator { levels })
 }
 
+fn ngff_datasets(metadata: &NodeMetadata) -> Option<Vec<NgffDataset>> {
+    let attributes = match metadata {
+        NodeMetadata::Group(group) => match group {
+            zarrs::metadata::GroupMetadata::V3(group) => &group.attributes,
+            zarrs::metadata::GroupMetadata::V2(group) => &group.attributes,
+        },
+        NodeMetadata::Array(_) => return None,
+    };
+    let attributes = serde_json::Value::Object(attributes.clone());
+    let ngff: NgffAttributes = serde_json::from_value(attributes).ok()?;
+    ngff.multiscales
+        .into_iter()
+        .find_map(|multiscale| (!multiscale.datasets.is_empty()).then_some(multiscale.datasets))
+}
+
+fn ngff_array_location(path: &str) -> Result<String, Error> {
+    let path = path.trim_matches('/');
+    if path.is_empty()
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(format!("invalid NGFF dataset path {path:?}").into());
+    }
+    Ok(format!("/{path}"))
+}
+
 impl ZarrSourceState {
     fn from_array(path: PathBuf, array: Array<dyn ZarrReadStorage>) -> Result<Self, Error> {
+        Self::from_array_with_spacing(path, array, None)
+    }
+
+    fn from_array_with_spacing(
+        path: PathBuf,
+        array: Array<dyn ZarrReadStorage>,
+        ngff_spacing: Option<Vec<f32>>,
+    ) -> Result<Self, Error> {
         let dimensions = from_zarr_pos(array.shape()).global();
         let nd = dimensions.len();
         let num_chunks = from_zarr_pos(&array.chunk_grid_shape().unwrap()).chunk();
@@ -198,16 +291,20 @@ impl ZarrSourceState {
             return Err("Array does not appear to have a regular grid".into());
         }
 
-        let spacing = array
-            .attributes()
-            .get(SPACING_KEY)
-            .and_then(|s| s.as_array())
-            .and_then(|s| {
-                s.into_iter()
-                    .map(|v| v.as_f64().map(|v| v as f32))
-                    .collect::<Option<Vec<_>>>()
+        let spacing = ngff_spacing
+            .and_then(|spacing| Vector::try_from_slice(&spacing).ok())
+            .or_else(|| {
+                array
+                    .attributes()
+                    .get(SPACING_KEY)
+                    .and_then(|s| s.as_array())
+                    .and_then(|s| {
+                        s.into_iter()
+                            .map(|v| v.as_f64().map(|v| v as f32))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .and_then(|s| Vector::try_from_slice(s.as_slice()).ok())
             })
-            .and_then(|s| Vector::try_from_slice(s.as_slice()).ok())
             .unwrap_or_else(|| {
                 //eprintln!("Missing spacing information. Using default 1.0");
                 Vector::fill_with_len(1.0, nd)
@@ -488,10 +585,15 @@ pub async fn save_tensor<'cref, 'inv>(
     hints: WriteHints,
 ) -> Result<(), palace_core::Error> {
     let store = create_store_for_path(&path)?;
-    let array = create_array_for_tensor(t, &hints)?.build(store, "/array")?;
+    let array = create_array_for_tensor(t, &hints)?.build(Arc::clone(&store), "/array")?;
 
     array.store_metadata()?;
-    write_tensor(ctx, &array, t).await
+    write_tensor(ctx, &array, t).await?;
+    drop(array);
+    // Finalization errors must be returned to the caller; relying on ZipWriter's Drop would
+    // only print them to stderr after this API had already reported success.
+    store.flush()?;
+    Ok(())
 }
 
 pub async fn save_embedded_tensor<'cref, 'inv>(
@@ -501,11 +603,15 @@ pub async fn save_embedded_tensor<'cref, 'inv>(
     hints: WriteHints,
 ) -> Result<(), palace_core::Error> {
     let store = create_store_for_path(&path)?;
-    let array = create_array_for_embedded_tensor(t, &hints)?.build(store, "/array")?;
+    let array = create_array_for_embedded_tensor(t, &hints)?.build(Arc::clone(&store), "/array")?;
 
     array.store_metadata()?;
 
-    write_tensor(ctx, &array, t).await
+    write_tensor(ctx, &array, t).await?;
+    drop(array);
+    // See save_tensor: make a completed ZIP archive readable and report finalization failure.
+    store.flush()?;
+    Ok(())
 }
 
 fn level_path(level: usize) -> String {
@@ -585,5 +691,53 @@ pub fn save_lod_tensor(
         })?;
     }
 
+    // `ZipWriter` writes its central directory only when flushed/finalized. Keep the store
+    // appendable for intermediate pyramid levels, but make every completed save immediately
+    // readable by Palace and other Zarr consumers.
+    store.flush()?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    #[test]
+    fn ngff_declared_pyramid_paths_and_scales_open_without_fallback_arrays() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("palace-zarr-ngff-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"multiscales":[{"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[0.29,0.26,0.26]}]},{"path":"1","coordinateTransformations":[{"type":"scale","scale":[0.29,0.52,0.52]}]},{"path":"2","coordinateTransformations":[{"type":"scale","scale":[0.58,1.04,1.04]}]}]}]}}"#,
+        )
+        .unwrap();
+        for level in ["0", "1", "2"] {
+            let directory = root.join(level);
+            fs::create_dir(&directory).unwrap();
+            fs::write(
+                directory.join("zarr.json"),
+                r#"{"zarr_format":3,"node_type":"array","shape":[8,8,8],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,8,8]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}}"#,
+            )
+            .unwrap();
+        }
+        let lod = open_lod(root.clone(), "/level".into()).unwrap();
+
+        assert_eq!(lod.levels.len(), 3);
+        assert_eq!(lod.levels[0].embedding_data.spacing[0], 0.29);
+        assert_eq!(lod.levels[0].embedding_data.spacing[1], 0.26);
+        assert_eq!(lod.levels[1].embedding_data.spacing[1], 0.52);
+        assert_eq!(lod.levels[2].embedding_data.spacing[0], 0.58);
+        assert_eq!(lod.levels[2].embedding_data.spacing[2], 1.04);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -9,6 +9,7 @@ use crate::{
     array::{ChunkIndex, VolumeMetaData},
     data::{BrickPosition, LocalVoxelPosition, VoxelPosition},
     dtypes::{DType, ElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataDescriptor, DataParam, OperatorDescriptor},
     operators::tensor::TensorOperator,
@@ -320,10 +321,10 @@ impl RawVolumeSourceState {
                         unsafe {
                             handle.initialized(
                                 *ctx,
-                                crate::vulkan::SrcBarrierInfo {
-                                    stage: vk::PipelineStageFlags2::TRANSFER,
-                                    access: vk::AccessFlags2::TRANSFER_WRITE,
-                                },
+                                crate::vulkan::SrcBarrierInfo::from_semantics(
+                                    Stage::TRANSFER,
+                                    Access::TRANSFER_WRITE,
+                                ),
                             )
                         };
 

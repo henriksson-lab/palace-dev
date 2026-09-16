@@ -1,11 +1,10 @@
 use std::borrow::Cow;
 
-use ash::vk;
-
 use crate::{
     array::{ImageMetaData, TensorEmbeddingData, TensorMetaData, VolumeMetaData},
     dim::{DynDimension, D2, D3},
     dtypes::StaticElementType,
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     operators::tensor::TensorOperator,
@@ -267,10 +266,10 @@ void main()
                     unsafe {
                         gpu_brick_out.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
                         )
                     };
                 }

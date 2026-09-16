@@ -1,0 +1,14 @@
+[package]
+name = "palace-wgpu-spike"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Portable bounded brick-pool spike for the Palace wgpu backend"
+
+[dependencies]
+palace-core = { path = "../palace-core", default-features = false }
+palace-wgpu = { path = "../palace-wgpu" }
+newvolim-render = { path = "../../crates/newvolim-render" }
+newvolim-scene = { path = "../../crates/newvolim-scene" }
+pollster = "1"
+wgpu = "30"

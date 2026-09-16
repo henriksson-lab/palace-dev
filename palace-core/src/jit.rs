@@ -1,7 +1,6 @@
 use derive_more::From;
 use std::fmt::{Display, Write};
 
-use ash::vk;
 use futures::StreamExt;
 use id::{Id, Identify};
 
@@ -9,6 +8,7 @@ use crate::{
     array::TensorMetaData,
     dim::{DDyn, DynDimension},
     dtypes::{AsDynType, DType, ElementType, ScalarType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, DataParamWithExternalId, OperatorDescriptor, OperatorParameter},
     operators::tensor::TensorOperator,
@@ -1125,10 +1125,10 @@ impl<D: DynDimension> JitTensorOperator<D> {
 
                     let device = ctx.preferred_device(loc);
 
-                    let access_info = DstBarrierInfo {
-                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                    };
+                    let access_info = DstBarrierInfo::from_semantics(
+                        Stage::COMPUTE_SHADER,
+                        Access::SHADER_READ | Access::SHADER_WRITE,
+                    );
                     let m = (*metadata).clone().into_dyn();
 
                     let num_chunk_elements = m.num_chunk_elements();
@@ -1269,17 +1269,17 @@ impl<D: DynDimension> JitTensorOperator<D> {
                             match output {
                                 MaybeInplaceHandle::Inplace(h) => h.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 ),
                                 MaybeInplaceHandle::NotInplace(w) => w.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 ),
                             }
                         };

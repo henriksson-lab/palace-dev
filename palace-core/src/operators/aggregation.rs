@@ -1,6 +1,5 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use ash::vk;
 use futures::StreamExt;
 use id::Identify;
 use itertools::Itertools;
@@ -11,6 +10,7 @@ use crate::{
     data::{ChunkCoordinate, LocalCoordinate},
     dim::DynDimension,
     dtypes::{DType, ElementType, StaticElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     vec::Vector,
@@ -277,14 +277,11 @@ fn scalar_aggregation<'op, D: DynDimension>(
                 });
 
                 ctx.submit(device.barrier(
-                    SrcBarrierInfo {
-                        stage: vk::PipelineStageFlags2::TRANSFER,
-                        access: vk::AccessFlags2::TRANSFER_WRITE,
-                    },
-                    DstBarrierInfo {
-                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                    },
+                    SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+                    DstBarrierInfo::from_semantics(
+                        Stage::COMPUTE_SHADER,
+                        Access::SHADER_READ | Access::SHADER_WRITE,
+                    ),
                 ))
                 .await;
 
@@ -293,10 +290,10 @@ fn scalar_aggregation<'op, D: DynDimension>(
                         input.chunks.request_gpu(
                             device.id,
                             *pos,
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_READ,
-                            },
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ,
+                            ),
                         ),
                         *pos,
                     )
@@ -326,10 +323,7 @@ fn scalar_aggregation<'op, D: DynDimension>(
                 unsafe {
                     sum.initialized(
                         *ctx,
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_WRITE,
-                        },
+                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
                     )
                 };
 
@@ -385,10 +379,10 @@ pub fn chunk_aggregation<'op, D: DynDimension>(
                                 input.chunks.request_gpu(
                                     device.id,
                                     *pos,
-                                    DstBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_READ,
-                                    },
+                                    DstBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_READ,
+                                    ),
                                 ),
                                 *pos,
                             )
@@ -410,14 +404,11 @@ pub fn chunk_aggregation<'op, D: DynDimension>(
                     });
 
                     ctx.submit(device.barrier(
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::TRANSFER,
-                            access: vk::AccessFlags2::TRANSFER_WRITE,
-                        },
-                        DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                        },
+                        SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+                        DstBarrierInfo::from_semantics(
+                            Stage::COMPUTE_SHADER,
+                            Access::SHADER_READ | Access::SHADER_WRITE,
+                        ),
                     ))
                     .await;
 
@@ -448,10 +439,10 @@ pub fn chunk_aggregation<'op, D: DynDimension>(
                     unsafe {
                         out_buf.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
                         )
                     };
                 }

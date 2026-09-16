@@ -1,6 +1,7 @@
-use std::rc::Rc;
 use std::{io::BufReader, path::PathBuf};
+use std::{mem::MaybeUninit, rc::Rc};
 
+use ash::vk;
 use id::Id;
 
 use std::fs::File;
@@ -8,13 +9,374 @@ use std::io::BufWriter;
 
 use palace_core::dtypes::StaticElementType;
 use palace_core::operators::tensor::{FrameOperator, ImageOperator};
-use palace_core::{data::Vector, dim::*, task::OpaqueTaskContext};
+use palace_core::{
+    data::Vector,
+    dim::*,
+    gpu::{Access, Stage},
+    operator::OperatorNetworkNode,
+    task::OpaqueTaskContext,
+    vulkan::{memory::copy_to_cpu, DstBarrierInfo, SrcBarrierInfo},
+};
+
+/// A completed CPU-resident Palace colour frame before any image-file encoding.
+///
+/// This keeps the regular Palace storage/readback path available to callers that need a frame
+/// transport other than PNG. It deliberately carries only colour today; a renderer-owned depth
+/// attachment requires a separate operator and must not be fabricated from raster pixels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RgbaFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl RgbaFrame {
+    /// Creates a complete, tightly-packed eight-bit RGBA frame.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, palace_core::Error> {
+        if width == 0 || height == 0 {
+            return Err("RGBA frame dimensions must be non-zero".into());
+        }
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(height as usize))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "RGBA frame dimensions overflow usize".to_owned())?;
+        if pixels.len() != expected {
+            return Err(format!(
+                "RGBA frame has {} bytes; {width}×{height} requires {expected}",
+                pixels.len()
+            )
+            .into());
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+}
+
+/// A CPU-resident `f32` first-opacity ray-distance attachment paired with a frame.
+///
+/// Values are in the renderer's physical camera-ray units. A finite value must be non-negative;
+/// positive infinity is the only non-finite value permitted and denotes a ray with no opacity
+/// contribution. Keeping this validation at the readback boundary prevents a future Vulkan
+/// attachment from becoming an accidental unbounded annotation-picking input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RayDistanceFrame {
+    width: u32,
+    height: u32,
+    distances: Vec<f32>,
+}
+
+impl RayDistanceFrame {
+    pub fn new(width: u32, height: u32, distances: Vec<f32>) -> Result<Self, palace_core::Error> {
+        if width == 0 || height == 0 {
+            return Err("ray-distance frame dimensions must be non-zero".into());
+        }
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(height as usize))
+            .ok_or_else(|| "ray-distance frame dimensions overflow usize".to_owned())?;
+        if distances.len() != expected {
+            return Err(format!(
+                "ray-distance frame has {} values; {width}×{height} requires {expected}",
+                distances.len()
+            )
+            .into());
+        }
+        if let Some((index, value)) =
+            distances.iter().copied().enumerate().find(|(_, value)| {
+                !((value.is_finite() && *value >= 0.0) || *value == f32::INFINITY)
+            })
+        {
+            return Err(format!(
+                "ray-distance frame value {index} must be non-negative finite or +infinity, got {value}"
+            )
+            .into());
+        }
+        Ok(Self {
+            width,
+            height,
+            distances,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn distances(&self) -> &[f32] {
+        &self.distances
+    }
+
+    pub fn into_distances(self) -> Vec<f32> {
+        self.distances
+    }
+}
+
+/// Completed colour and optional depth surfaces from one render request.
+///
+/// Generic image operators can construct this with `None`. Palace's raycaster supplies
+/// `Some(RayDistanceFrame)` from its own `f32` surface; callers never infer it from PNG pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameAttachments {
+    color: RgbaFrame,
+    ray_distance: Option<RayDistanceFrame>,
+}
+
+impl FrameAttachments {
+    pub fn new(
+        color: RgbaFrame,
+        ray_distance: Option<RayDistanceFrame>,
+    ) -> Result<Self, palace_core::Error> {
+        if let Some(depth) = &ray_distance {
+            if (depth.width, depth.height) != (color.width, color.height) {
+                return Err(format!(
+                    "ray-distance attachment is {}×{} but colour frame is {}×{}",
+                    depth.width, depth.height, color.width, color.height
+                )
+                .into());
+            }
+        }
+        Ok(Self {
+            color,
+            ray_distance,
+        })
+    }
+
+    pub fn color(&self) -> &RgbaFrame {
+        &self.color
+    }
+
+    pub fn ray_distance(&self) -> Option<&RayDistanceFrame> {
+        self.ray_distance.as_ref()
+    }
+
+    pub fn into_parts(self) -> (RgbaFrame, Option<RayDistanceFrame>) {
+        (self.color, self.ray_distance)
+    }
+}
+
+/// File-format representations of one completed frame request.
+///
+/// `color_png` is always present because every frame has display colour. `ray_distance_pfm` is
+/// present only when the renderer supplied the validated first-opacity attachment. Keeping the
+/// two values together makes it impossible for a transport caller to accidentally encode depth
+/// from a different frame or silently discard an available attachment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncodedFrameAttachments {
+    color_png: Vec<u8>,
+    ray_distance_pfm: Option<Vec<u8>>,
+}
+
+impl EncodedFrameAttachments {
+    pub fn color_png(&self) -> &[u8] {
+        &self.color_png
+    }
+
+    pub fn ray_distance_pfm(&self) -> Option<&[u8]> {
+        self.ray_distance_pfm.as_deref()
+    }
+
+    pub fn into_parts(self) -> (Vec<u8>, Option<Vec<u8>>) {
+        (self.color_png, self.ray_distance_pfm)
+    }
+}
 
 pub async fn write<'cref, 'inv: 'cref, 'op: 'inv>(
     ctx: OpaqueTaskContext<'cref, 'inv>,
     input: &'inv ImageOperator<StaticElementType<Vector<D4, u8>>>,
     path: PathBuf,
 ) -> Result<(), palace_core::Error> {
+    let encoded = encode(ctx, input).await?;
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    std::io::Write::write_all(&mut writer, &encoded)?;
+    Ok(())
+}
+
+/// Encodes a completed Palace frame as an in-memory RGBA PNG.
+///
+/// This is the frame-server and embedded-webview boundary: it requests the image through the
+/// regular CPU storage path, rather than exposing a Vulkan swapchain image or a platform window.
+/// Callers that want a file can use [`write`].
+pub async fn encode<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    input: &'inv ImageOperator<StaticElementType<Vector<D4, u8>>>,
+) -> Result<Vec<u8>, palace_core::Error> {
+    let attachments = read_attachments(ctx, input).await?;
+    Ok(encode_attachments(&attachments).into_parts().0)
+}
+
+/// Resolves the completed colour surface and any renderer-provided attachments for one frame.
+///
+/// Generic image operators do not imply a distance surface, so this path truthfully returns
+/// `None`. Raycast callers use [`read_raycast_attachments`] for the renderer-owned paired
+/// surface instead of inferring depth from encoded colour.
+pub async fn read_attachments<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    input: &'inv ImageOperator<StaticElementType<Vector<D4, u8>>>,
+) -> Result<FrameAttachments, palace_core::Error> {
+    FrameAttachments::new(read_rgba(ctx, input).await?, None)
+}
+
+/// Resolves the paired surfaces produced by Palace's raycaster.
+///
+/// Unlike [`read_attachments`], this function is specific to the raycast operator: it reads the
+/// independent `state_depth` surface owned by that exact colour operator after resolving its
+/// colour frame. A different image operator has no such surface and must use the colour-only
+/// helper instead.
+pub async fn read_raycast_attachments<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    color_input: &'inv FrameOperator,
+    raycast_producer: &'inv FrameOperator,
+) -> Result<FrameAttachments, palace_core::Error> {
+    let metadata = raycast_producer.metadata;
+    let device = ctx.first_device();
+    let chunk_id = metadata.chunk_index(&Vector::fill(0.into()));
+    // State-cache pages use the raycaster's fixed output chunk allocation; only the leading
+    // physical frame extent is visible for a smaller edge chunk.
+    let cache_values = metadata.chunk_size.hmul();
+    let layout = std::alloc::Layout::array::<f32>(cache_values)?;
+    let state = ctx
+        .submit(ctx.access_state_cache_gpu_for(
+            device,
+            raycast_producer.chunks.descriptor().id,
+            chunk_id,
+            "state_depth",
+            layout,
+        ))
+        .await;
+    // Reserve the producer-owned cache before its colour request is scheduled. The raycaster
+    // will then observe this same allocation as `Existing`, rather than a later reader creating
+    // a second cache generation after the producer has finished. A fresh surface starts at the
+    // explicit no-hit sentinel so pixels the progressive pass has not reached remain valid.
+    let state = state.init(|state| {
+        device.with_cmd_buffer(|cmd| unsafe {
+            device.functions().cmd_fill_buffer(
+                cmd.raw(),
+                state.buffer,
+                0,
+                vk::WHOLE_SIZE,
+                0x7F80_0000,
+            );
+        });
+    });
+    ctx.submit(device.barrier(
+        SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+        DstBarrierInfo::from_semantics(
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        ),
+    ))
+    .await;
+    let color = read_rgba(ctx, color_input).await?;
+    let visible_values = usize::try_from(color.width())
+        .ok()
+        .and_then(|width| width.checked_mul(color.height() as usize))
+        .ok_or_else(|| "ray-distance dimensions overflow usize".to_owned())?;
+    let mut raw = Vec::<MaybeUninit<f32>>::with_capacity(cache_values);
+    ctx.submit(device.barrier(
+        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
+        DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
+    ))
+    .await;
+    // The GPU copy writes every byte before the values are read below.
+    unsafe {
+        raw.set_len(cache_values);
+        copy_to_cpu(ctx, device, state.buffer, layout, raw.as_mut_ptr().cast()).await;
+    }
+    // Palace frame metadata is stored as `[height, width]`; the GPU shader's linear
+    // `x + y * stride` layout therefore uses the second dimension as its row stride.
+    let physical_width = metadata.chunk_info(chunk_id).mem_dimensions.raw().y() as usize;
+    let visible_width = color.width() as usize;
+    let visible_height = color.height() as usize;
+    if physical_width < visible_width {
+        return Err("ray-distance physical row is narrower than the colour frame".into());
+    }
+    let distances = (0..visible_height)
+        .flat_map(|row| {
+            let start = row * physical_width;
+            raw[start..start + visible_width]
+                .iter()
+                .map(|value| unsafe { value.assume_init() })
+        })
+        .collect::<Vec<f32>>();
+    debug_assert_eq!(distances.len(), visible_values);
+    // A progressive render may have colour ready while its auxiliary cache is still
+    // incomplete. Never turn uninitialized GPU bytes into a transport attachment:
+    // retain the established colour frame and emit depth only after full validation.
+    let ray_distance = RayDistanceFrame::new(
+        metadata.dimensions.raw().x(),
+        metadata.dimensions.raw().y(),
+        distances,
+    )?;
+    FrameAttachments::new(color, Some(ray_distance))
+}
+
+/// Encodes a CPU-resident [`RgbaFrame`] as a lossless eight-bit RGBA PNG.
+pub fn encode_rgba(frame: &RgbaFrame) -> Vec<u8> {
+    encode_rgba_png(frame.width, frame.height, &frame.pixels)
+}
+
+/// Encodes all surfaces supplied by one completed render request.
+///
+/// The PNG is intentionally colour-only. A genuine first-opacity attachment travels beside it
+/// as PFM so its physical `f32` values and `+∞` no-hit sentinel cannot be conflated with display
+/// alpha. A colour-only Palace raycaster produces `None` here rather than a fabricated sidecar.
+pub fn encode_attachments(attachments: &FrameAttachments) -> EncodedFrameAttachments {
+    EncodedFrameAttachments {
+        color_png: encode_rgba(attachments.color()),
+        ray_distance_pfm: attachments.ray_distance().map(encode_ray_distance_pfm),
+    }
+}
+
+/// Encodes a first-opacity attachment as a little-endian grayscale PFM sidecar.
+///
+/// PFM preserves the attachment's `f32` physical ray distances, including the explicit `+∞`
+/// no-hit value, without quantizing it into the display PNG. Rows are written bottom-to-top as
+/// required by the PFM convention. The sidecar is transport data, not a display image.
+pub fn encode_ray_distance_pfm(frame: &RayDistanceFrame) -> Vec<u8> {
+    let mut encoded = format!("Pf\n{} {}\n-1.0\n", frame.width, frame.height).into_bytes();
+    let row_width = frame.width as usize;
+    for row in frame.distances.chunks_exact(row_width).rev() {
+        for distance in row {
+            encoded.extend_from_slice(&distance.to_le_bytes());
+        }
+    }
+    encoded
+}
+
+/// Resolves one complete Palace RGBA frame through its normal CPU storage path.
+///
+/// `input` must be rechunked to a single image chunk. This is the same requirement as PNG
+/// encoding, made explicit so frame streaming and later multi-attachment readback share the
+/// exact resolution boundary.
+pub async fn read_rgba<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    input: &'inv ImageOperator<StaticElementType<Vector<D4, u8>>>,
+) -> Result<RgbaFrame, palace_core::Error> {
     let m = input.metadata;
 
     if m.dimensions != m.chunk_size.global() {
@@ -24,10 +386,21 @@ pub async fn write<'cref, 'inv: 'cref, 'op: 'inv>(
     let chunk_id = input.metadata.chunk_index(&Vector::fill(0.into()));
     let img = ctx.submit(input.chunks.request(chunk_id)).await;
 
-    let file = File::create(path).unwrap();
-    let ref mut w = BufWriter::new(file);
+    let data = img
+        .into_iter()
+        .map(|v| {
+            let res: [u8; 4] = (*v).into();
+            res
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    RgbaFrame::new(m.dimensions.raw().x(), m.dimensions.raw().y(), data)
+}
 
-    let mut encoder = png::Encoder::new(w, m.dimensions.raw().x(), m.dimensions.raw().y());
+fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    assert_eq!(pixels.len(), width as usize * height as usize * 4);
+    let mut encoded = Vec::new();
+    let mut encoder = png::Encoder::new(&mut encoded, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_source_gamma(png::ScaledFloat::new(1.0));
@@ -40,18 +413,9 @@ pub async fn write<'cref, 'inv: 'cref, 'op: 'inv>(
     );
     encoder.set_source_chromaticities(source_chromaticities);
     let mut writer = encoder.write_header().unwrap();
-
-    let data = img
-        .into_iter()
-        .map(|v| {
-            let res: [u8; 4] = (*v).into();
-            res
-        })
-        .flatten()
-        .collect::<Vec<_>>();
-    writer.write_image_data(&data).unwrap();
-
-    Ok(())
+    writer.write_image_data(pixels).unwrap();
+    drop(writer);
+    encoded
 }
 
 pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
@@ -62,7 +426,8 @@ pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
     let file = File::open(path)?;
     let r = BufReader::new(file);
 
-    let decoder = png::Decoder::new(r);
+    let mut decoder = png::Decoder::new(r);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().unwrap();
 
     let mut buf = vec![0; reader.output_buffer_size()];
@@ -71,14 +436,42 @@ pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
     let dimensions = [info.height, info.width].into();
 
     let bytes = &buf[..info.buffer_size()];
-    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(format!(
+            "PNG output must be normalized to 8 bits, got {:?}",
+            info.bit_depth
+        )
+        .into());
+    }
 
     match info.color_type {
-        png::ColorType::Grayscale => todo!(),
-        png::ColorType::Indexed => todo!(),
-        png::ColorType::GrayscaleAlpha => todo!(),
+        png::ColorType::Grayscale => {
+            let pixels = bytes
+                .iter()
+                .copied()
+                .map(|value| Vector::<D4, u8>::from([value, value, value, 255]))
+                .collect::<Rc<[Vector<D4, u8>]>>();
+            FrameOperator::from_rc_with_id(dimensions, pixels, id)
+        }
+        // Palette data is expanded by `normalize_to_color8`; retain an error instead of using a
+        // palette index as a colour should a future decoder configuration change that contract.
+        png::ColorType::Indexed => {
+            return Err("PNG palette data was not expanded to RGB".into());
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if bytes.len() % 2 != 0 {
+                return Err("grayscale-alpha PNG byte count is not pixel aligned".into());
+            }
+            let pixels = bytes
+                .chunks_exact(2)
+                .map(|value| Vector::<D4, u8>::from([value[0], value[0], value[0], value[1]]))
+                .collect::<Rc<[Vector<D4, u8>]>>();
+            FrameOperator::from_rc_with_id(dimensions, pixels, id)
+        }
         png::ColorType::Rgb => {
-            assert_eq!(bytes.len() % 3, 0);
+            if bytes.len() % 3 != 0 {
+                return Err("RGB PNG byte count is not pixel aligned".into());
+            }
             let pixels = bytes
                 .chunks(3)
                 .map(|v| Vector::<D4, u8>::from([v[0], v[1], v[2], 255]))
@@ -89,6 +482,138 @@ pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
         png::ColorType::Rgba => {
             let pixels = bytemuck::cast_slice::<_, Vector<D4, u8>>(bytes);
             FrameOperator::from_rc_with_id(dimensions, pixels.into(), id)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        encode_attachments, encode_ray_distance_pfm, encode_rgba_png, FrameAttachments,
+        RayDistanceFrame, RgbaFrame,
+    };
+    use std::{
+        fs,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static TEMP_PNG_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temporary_png_path(kind: &str) -> std::path::PathBuf {
+        let sequence = TEMP_PNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "palace-png-{kind}-{}-{sequence}.png",
+            std::process::id()
+        ))
+    }
+
+    fn write_test_png(path: &std::path::Path, color: png::ColorType, pixels: &[u8]) {
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, 2, 1);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(pixels).unwrap();
+        drop(writer);
+        fs::write(path, encoded).unwrap();
+    }
+
+    #[test]
+    fn encodes_a_valid_rgba_png_in_memory() {
+        let pixels = [10, 20, 30, 255, 40, 50, 60, 128];
+        let encoded = encode_rgba_png(2, 1, &pixels);
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(encoded));
+        let mut reader = decoder.read_info().unwrap();
+        let mut output = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut output).unwrap();
+
+        assert_eq!(info.width, 2);
+        assert_eq!(info.height, 1);
+        assert_eq!(&output[..info.buffer_size()], &pixels);
+    }
+
+    #[test]
+    fn rgba_frame_keeps_dimensions_with_unencoded_pixels() {
+        let frame = RgbaFrame::new(1, 1, vec![1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            frame.width() * frame.height() * 4,
+            frame.pixels().len() as u32
+        );
+        assert!(RgbaFrame::new(1, 1, vec![1, 2, 3]).is_err());
+        assert!(RgbaFrame::new(0, 1, vec![]).is_err());
+    }
+
+    #[test]
+    fn depth_attachment_preserves_infinity_but_rejects_invalid_gpu_values() {
+        let depth = RayDistanceFrame::new(2, 1, vec![0.25, f32::INFINITY]).unwrap();
+        assert_eq!(depth.width(), 2);
+        assert_eq!(depth.height(), 1);
+        assert_eq!(depth.distances(), &[0.25, f32::INFINITY]);
+        assert!(RayDistanceFrame::new(1, 1, vec![f32::NAN]).is_err());
+        assert!(RayDistanceFrame::new(1, 1, vec![f32::NEG_INFINITY]).is_err());
+        assert!(RayDistanceFrame::new(1, 1, vec![-0.25]).is_err());
+        assert!(RayDistanceFrame::new(2, 1, vec![0.25]).is_err());
+        assert!(RayDistanceFrame::new(0, 1, vec![]).is_err());
+    }
+
+    #[test]
+    fn depth_attachment_encodes_a_lossless_little_endian_pfm_sidecar() {
+        let depth = RayDistanceFrame::new(2, 2, vec![1.0, 2.0, 3.0, f32::INFINITY]).unwrap();
+        let encoded = encode_ray_distance_pfm(&depth);
+        let header = b"Pf\n2 2\n-1.0\n";
+        assert_eq!(&encoded[..header.len()], header);
+        let values = encoded[header.len()..]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        // PFM stores the bottom row first while `RayDistanceFrame` is top-to-bottom.
+        assert_eq!(values, vec![3.0, f32::INFINITY, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn attachments_require_matching_physical_frame_dimensions() {
+        let color = RgbaFrame::new(2, 1, vec![0; 8]).unwrap();
+        let depth = RayDistanceFrame::new(2, 1, vec![1.0, f32::INFINITY]).unwrap();
+        let attachments = FrameAttachments::new(color.clone(), Some(depth)).unwrap();
+        assert_eq!(attachments.color(), &color);
+        assert!(attachments.ray_distance().is_some());
+        let wrong_size = RayDistanceFrame::new(1, 1, vec![1.0]).unwrap();
+        assert!(FrameAttachments::new(color, Some(wrong_size)).is_err());
+    }
+
+    #[test]
+    fn encoded_attachments_keep_one_colour_frame_paired_with_optional_depth() {
+        let color = RgbaFrame::new(2, 1, vec![8; 8]).unwrap();
+        let depth = RayDistanceFrame::new(2, 1, vec![0.5, f32::INFINITY]).unwrap();
+        let encoded =
+            encode_attachments(&FrameAttachments::new(color.clone(), Some(depth)).unwrap());
+        assert_eq!(encoded.color_png(), encode_rgba_png(2, 1, color.pixels()));
+        assert_eq!(
+            encoded.ray_distance_pfm(),
+            Some(&b"Pf\n2 1\n-1.0\n\0\0\0?\0\0\x80\x7f"[..])
+        );
+
+        let colour_only = encode_attachments(&FrameAttachments::new(color, None).unwrap());
+        assert!(colour_only.ray_distance_pfm().is_none());
+    }
+
+    #[test]
+    fn png_input_accepts_grayscale_and_grayscale_alpha_as_rgba_frames() {
+        for (kind, color, pixels) in [
+            ("gray", png::ColorType::Grayscale, vec![20, 220]),
+            (
+                "gray-alpha",
+                png::ColorType::GrayscaleAlpha,
+                vec![20, 10, 220, 200],
+            ),
+        ] {
+            let path = temporary_png_path(kind);
+            write_test_png(&path, color, &pixels);
+            let frame = super::read(path.clone()).unwrap();
+            fs::remove_file(path).unwrap();
+            assert_eq!(frame.metadata.dimensions.raw().x(), 2);
+            assert_eq!(frame.metadata.dimensions.raw().y(), 1);
         }
     }
 }

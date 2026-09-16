@@ -115,7 +115,7 @@ impl<V: State> State for Vec<V> {
 
     fn load(store: &Store, location: NodeRef) -> Result<Self> {
         if let ResolveResult::Seq(seq) = store.to_val(location)? {
-            seq.into_iter()
+            seq.iter()
                 .map(|loc| V::load(store, *loc))
                 .collect::<std::result::Result<Vec<V>, _>>()
         } else {
@@ -271,7 +271,7 @@ impl Store {
     }
     pub fn load<H: NodeHandle>(&self, node: &H) -> H::NodeType {
         let node = node.unpack();
-        self.load_unchecked(&node)
+        self.load_unchecked(node)
     }
 
     pub fn link_unchecked(
@@ -340,8 +340,8 @@ impl Store {
 
     fn to_val_inner(&self, root: NodeRef, link_budget: usize) -> Result<ResolveResult<'_>> {
         match &self.elms[root.index] {
-            Node::Dir(s) => Ok(ResolveResult::Struct(&s)),
-            Node::Seq(s) => Ok(ResolveResult::Seq(&s)),
+            Node::Dir(s) => Ok(ResolveResult::Struct(s)),
+            Node::Seq(s) => Ok(ResolveResult::Seq(s)),
             Node::Val(v) => Ok(ResolveResult::Atom(v.clone())),
             Node::Link(l) if link_budget > 0 => self.to_val_inner(*l, link_budget - 1),
             Node::Link(_l) => Err(Error::LinkReferenceCycle),

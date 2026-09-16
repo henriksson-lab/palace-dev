@@ -1,4 +1,3 @@
-use ash::vk;
 use itertools::Itertools;
 
 use crate::{
@@ -6,7 +5,8 @@ use crate::{
     coordinate::ChunkCoordinate,
     data::{Matrix, Vector, AABB},
     dim::*,
-    dtypes::{DType, ElementType},
+    dtypes::{DType, ElementType, StaticElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OpaqueOperator, OperatorDescriptor},
     operators::conv::BorderHandling,
@@ -18,6 +18,376 @@ use crate::{
 };
 
 use super::tensor::{EmbeddedTensorOperator, LODTensorOperator, TensorOperator};
+
+/// Portable CPU-page resample used while a tensor closure has CPU handles but no selected WGPU
+/// storage handle yet. It shares the bounded page, ownership, and ND mapping contract with the
+/// portable recorder rather than reimplementing nearest-neighbour indexing in an operator.
+pub fn portable_resample_cpu_page<T: crate::gpu::PortablePageScalar>(
+    source_owner: u64,
+    destination_owner: u64,
+    layout: &crate::gpu::PortableResampleLayout,
+    input: &[T],
+) -> Option<Vec<T>> {
+    crate::gpu::PortableTensorPage::resample_scalars(source_owner, destination_owner, layout, input)
+}
+
+/// Resample one complete scalar tensor page through the portable page contract.
+///
+/// This is intentionally a narrow scheduler bridge, rather than a replacement for the existing
+/// Vulkan-backed `resample_transform`: the complete source and output tensors must fit portable
+/// pages, while the source may be assembled from several normal CPU chunks. It gives the portable
+/// backend an honest tensor-operator entry point while the general multi-page GPU migration is
+/// still in progress. The scalar must have a lossless portable-word conversion; `u16` and `u32`
+/// are currently supported.
+pub fn portable_resample_cpu<
+    D: DynDimension,
+    T: crate::gpu::PortablePageScalar + crate::storage::Element,
+>(
+    input: TensorOperator<D, StaticElementType<T>>,
+    output_size: TensorMetaData<D>,
+) -> Result<TensorOperator<D, StaticElementType<T>>, crate::Error> {
+    let layout = crate::gpu::PortableResampleLayout::new(
+        input
+            .metadata
+            .dimensions
+            .iter()
+            .map(|extent| extent.raw)
+            .collect(),
+        output_size
+            .dimensions
+            .iter()
+            .map(|extent| extent.raw)
+            .collect(),
+    )
+    .ok_or_else(|| std::io::Error::other("portable scalar resample dimensions exceed one page"))?;
+
+    Ok(TensorOperator::with_state(
+        op_descriptor!(),
+        Default::default(),
+        output_size.clone(),
+        (input, DataParam(layout), DataParam(output_size.clone())),
+        |ctx, positions, _loc, (input, layout, output_size)| {
+            async move {
+                let input_dimensions = input
+                    .metadata
+                    .dimensions
+                    .iter()
+                    .map(|extent| extent.raw)
+                    .collect::<Vec<_>>();
+                let mut complete_input = vec![None; layout.input_words()];
+                for index in input.metadata.chunk_indices() {
+                    let chunk = ctx.submit(input.chunks.request(index)).await;
+                    let info = input.metadata.chunk_info(index);
+                    crate::operators::rechunk::copy_logical_chunk_into_complete_page(
+                        &mut complete_input,
+                        &chunk,
+                        &input_dimensions,
+                        &info
+                            .begin()
+                            .iter()
+                            .map(|coordinate| coordinate.raw)
+                            .collect::<Vec<_>>(),
+                        &info
+                            .logical_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect::<Vec<_>>(),
+                        &info
+                            .mem_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect::<Vec<_>>(),
+                    )
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "portable resample source chunk does not match metadata",
+                        )
+                    })?;
+                }
+                let input_page = complete_input
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "portable resample source chunks did not cover the input",
+                        )
+                    })?;
+                for pos in positions {
+                    let output_info = output_size.chunk_info(pos);
+                    let chunk_layout = crate::gpu::PortableResampleLayout::with_output_chunk(
+                        input_dimensions.clone(),
+                        output_size
+                            .dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                        output_info
+                            .begin()
+                            .iter()
+                            .map(|coordinate| coordinate.raw)
+                            .collect(),
+                        output_info
+                            .logical_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                        output_info
+                            .mem_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                    )
+                    .expect("validated portable output chunk");
+                    let source_page = crate::gpu::PortableTensorPage::from_scalars(1, &input_page)
+                        .ok_or_else(|| {
+                            std::io::Error::other("portable scalar page conversion failed")
+                        })?;
+                    let output_page = if let Some(recorder) = ctx.portable_operator_recorder() {
+                        let request = crate::gpu::PortableOperatorRequest::resample_nearest_nd(
+                            1,
+                            2,
+                            &chunk_layout,
+                        )
+                        .expect("validated portable layout has non-aliasing owners");
+                        recorder
+                            .record_portable_page(request, source_page)
+                            .map_err(std::io::Error::other)?
+                    } else {
+                        source_page.resample_with(2, &chunk_layout).ok_or_else(|| {
+                            std::io::Error::other("portable scalar CPU page resample failed")
+                        })?
+                    };
+                    let values = output_page.to_scalars().ok_or_else(|| {
+                        std::io::Error::other("portable scalar page readback overflowed")
+                    })?;
+
+                    let mut output_slot = ctx
+                        .submit(
+                            ctx.alloc_slot_num_elements(pos, values.len())
+                                .unwrap_value(),
+                        )
+                        .await;
+                    let mut output_values = &mut *output_slot;
+                    ctx.submit(ctx.spawn_compute(move || {
+                        crate::data::write_slice_uninit(&mut output_values, &values);
+                    }))
+                    .await;
+
+                    // The portable page layout and the allocated output have the same validated
+                    // element count, and `write_slice_uninit` initializes every element.
+                    unsafe { output_slot.initialized(*ctx) };
+                }
+                Ok(())
+            }
+            .into()
+        },
+    ))
+}
+
+/// Compatibility spelling for the first consumer of [`portable_resample_cpu`].
+pub fn portable_resample_u16_cpu<D: DynDimension>(
+    input: TensorOperator<D, StaticElementType<u16>>,
+    output_size: TensorMetaData<D>,
+) -> Result<TensorOperator<D, StaticElementType<u16>>, crate::Error> {
+    portable_resample_cpu(input, output_size)
+}
+
+/// Dynamically typed entry point for the bounded scalar portable resample contract.
+///
+/// This deliberately remains separate from [`resample_transform`].  The portable layout uses
+/// floor-based nearest-neighbour coordinates, whereas the long-standing transform operator
+/// rounds arbitrary transformed coordinates and supports borders and multiple chunks.  A caller
+/// can therefore opt into this exact portable contract without accidentally changing the pixel
+/// semantics of the general Vulkan operator.
+pub fn portable_resample_dynamic<D: DynDimension>(
+    input: TensorOperator<D, DType>,
+    output_size: TensorMetaData<D>,
+) -> Result<TensorOperator<D, DType>, crate::Error> {
+    match input.dtype().scalar {
+        crate::dtypes::ScalarType::U16 if input.dtype().is_scalar() => {
+            let typed: TensorOperator<D, StaticElementType<u16>> = input.try_into()?;
+            Ok(portable_resample_cpu(typed, output_size)?.into())
+        }
+        crate::dtypes::ScalarType::U32 if input.dtype().is_scalar() => {
+            let typed: TensorOperator<D, StaticElementType<u32>> = input.try_into()?;
+            Ok(portable_resample_cpu(typed, output_size)?.into())
+        }
+        _ => Err(std::io::Error::other(
+            "portable dynamic resample requires a scalar u16 or u32 tensor",
+        )
+        .into()),
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use crate::{
+        data::{GlobalCoordinate, LocalCoordinate},
+        operators::rechunk::portable_rechunk_cpu,
+    };
+
+    #[test]
+    fn portable_cpu_page_resample_uses_the_shared_nd_layout() {
+        let layout = crate::gpu::PortableResampleLayout::new(vec![2, 4], vec![2, 2]).unwrap();
+        let input: Vec<u16> = (0..8).collect();
+        assert_eq!(
+            portable_resample_cpu_page(1, 2, &layout, &input),
+            Some(vec![0, 2, 4, 6])
+        );
+        assert_eq!(
+            portable_resample_cpu_page::<u16>(1, 2, &layout, &input[..7]),
+            None
+        );
+    }
+
+    #[test]
+    fn portable_u16_operator_resamples_a_complete_cpu_tensor_page() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let output = portable_resample_u16_cpu(
+            input,
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 2])),
+        )
+        .unwrap();
+
+        crate::test_util::compare_tensor_fn(output, |values| {
+            for (value, expected) in values.iter_mut().zip([0, 2, 4, 6]) {
+                *value = expected;
+            }
+        });
+    }
+
+    #[test]
+    fn portable_u32_operator_uses_the_same_scalar_page_scheduler_path() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0_u32..8).collect(),
+        )
+        .unwrap();
+        let output = portable_resample_cpu(
+            input,
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 2])),
+        )
+        .unwrap();
+
+        crate::test_util::compare_tensor_fn(output, |values| {
+            for (value, expected) in values.iter_mut().zip([0, 2, 4, 6]) {
+                *value = expected;
+            }
+        });
+    }
+
+    #[test]
+    fn portable_resample_assembles_multiple_padded_source_chunks() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let mut split_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        split_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 3]);
+        let split = portable_rechunk_cpu(input, split_size).unwrap();
+        let output = portable_resample_cpu(
+            split,
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 2])),
+        )
+        .unwrap();
+
+        crate::test_util::compare_tensor_fn(output, |values| {
+            for (value, expected) in values.iter_mut().zip([0, 2, 4, 6]) {
+                *value = expected;
+            }
+        });
+    }
+
+    #[test]
+    fn portable_resample_writes_chunked_output_with_edge_padding() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 3]);
+        let output = portable_resample_cpu(input, output_size).unwrap();
+        let mut runtime = crate::runtime::RunTime::build()
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    let mut values = Vec::new();
+                    for index in 0..output.metadata.num_chunks() {
+                        values.extend_from_slice(
+                            &ctx.submit(output.chunks.request(ChunkIndex(index as u64)))
+                                .await,
+                        );
+                    }
+                    assert_eq!(values, [0, 1, 2, 3, 0, 0, 4, 5, 6, 7, 0, 0]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_dynamic_resample_round_trips_the_public_dtype_boundary() {
+        let input: TensorOperator<D2, DType> = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u32).collect(),
+        )
+        .unwrap()
+        .into();
+        let output: TensorOperator<D2, StaticElementType<u32>> = portable_resample_dynamic(
+            input,
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 2])),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        crate::test_util::compare_tensor_fn(output, |values| {
+            for (value, expected) in values.iter_mut().zip([0, 2, 4, 6]) {
+                *value = expected;
+            }
+        });
+    }
+
+    #[test]
+    fn portable_dynamic_resample_accepts_a_bounded_multi_chunk_source() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0_u32..8).collect(),
+        )
+        .unwrap();
+        let mut split_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        split_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 3]);
+        let split: TensorOperator<D2, DType> =
+            portable_rechunk_cpu(input, split_size).unwrap().into();
+        let output: TensorOperator<D2, StaticElementType<u32>> = portable_resample_dynamic(
+            split,
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 2])),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        crate::test_util::compare_tensor_fn(output, |values| {
+            for (value, expected) in values.iter_mut().zip([0, 2, 4, 6]) {
+                *value = expected;
+            }
+        });
+    }
+}
 
 pub fn resample_rescale_mat<'op, D: LargerDim>(
     input_size: TensorMetaData<D>,
@@ -303,10 +673,8 @@ void main() {
             async move {
                 let device = ctx.preferred_device(loc);
 
-                let dst_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let dst_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 let nd = input.dim().n();
                 let dtype_dyn: DType = input.dtype().into();
@@ -406,10 +774,10 @@ void main() {
                                     input.chunks.request_gpu(
                                         device.id,
                                         m_in.chunk_index(pos),
-                                        DstBarrierInfo {
-                                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                            access: vk::AccessFlags2::SHADER_READ,
-                                        },
+                                        DstBarrierInfo::from_semantics(
+                                            Stage::COMPUTE_SHADER,
+                                            Access::SHADER_READ,
+                                        ),
                                     )
                                 })))
                                 .await;
@@ -450,14 +818,14 @@ void main() {
 
                             // Make writes to the index visible
                             ctx.submit(device.barrier(
-                                SrcBarrierInfo {
-                                    stage: vk::PipelineStageFlags2::TRANSFER,
-                                    access: vk::AccessFlags2::TRANSFER_WRITE,
-                                },
-                                DstBarrierInfo {
-                                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                    access: vk::AccessFlags2::SHADER_READ,
-                                },
+                                SrcBarrierInfo::from_semantics(
+                                    Stage::TRANSFER,
+                                    Access::TRANSFER_WRITE,
+                                ),
+                                DstBarrierInfo::from_semantics(
+                                    Stage::COMPUTE_SHADER,
+                                    Access::SHADER_READ,
+                                ),
                             ))
                             .await;
 
@@ -484,10 +852,10 @@ void main() {
                             unsafe {
                                 gpu_brick_out.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }

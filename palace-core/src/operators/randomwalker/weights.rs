@@ -1,4 +1,3 @@
-use ash::vk;
 use id::Identify;
 
 use crate::{
@@ -6,6 +5,7 @@ use crate::{
     data::ChunkCoordinate,
     dim::{DynDimension, LargerDim},
     dtypes::{DType, ElementType, ScalarType, StaticElementType},
+    gpu::{Access, Stage},
     jit::{self, JitTensorOperator},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
@@ -118,10 +118,8 @@ pub fn random_walker_weight_pairs<D: DynDimension + LargerDim, T: ElementType>(
                     },
                 )?;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 positions.sort();
                 let push_constants = &push_constants;
@@ -179,10 +177,10 @@ pub fn random_walker_weight_pairs<D: DynDimension + LargerDim, T: ElementType>(
                             unsafe {
                                 out_chunk.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }
@@ -248,10 +246,8 @@ pub fn random_walker_weights_grady<D: DynDimension + LargerDim>(
                     },
                 )?;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 positions.sort();
                 let push_constants = &push_constants;
@@ -311,10 +307,10 @@ pub fn random_walker_weights_grady<D: DynDimension + LargerDim>(
                             unsafe {
                                 out_chunk.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }
@@ -503,10 +499,8 @@ pub fn best_centers_variable_gaussian<D: DynDimension + LargerDim>(
                     },
                 )?;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 positions.sort();
 
@@ -575,10 +569,10 @@ pub fn best_centers_variable_gaussian<D: DynDimension + LargerDim>(
                             unsafe {
                                 out_chunk.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }
@@ -704,10 +698,8 @@ fn random_walker_weights_variable_gaussian<D: DynDimension + LargerDim>(
                     },
                 )?;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 positions.sort();
 
@@ -799,10 +791,10 @@ fn random_walker_weights_variable_gaussian<D: DynDimension + LargerDim>(
                             unsafe {
                                 out_chunk.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }
@@ -879,10 +871,8 @@ pub fn random_walker_weights_bian<D: DynDimension + LargerDim>(
                     },
                 )?;
 
-                let read_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let read_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 positions.sort();
 
@@ -951,10 +941,10 @@ pub fn random_walker_weights_bian<D: DynDimension + LargerDim>(
                             unsafe {
                                 out_chunk.initialized(
                                     *ctx,
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE,
+                                    ),
                                 )
                             };
                         }

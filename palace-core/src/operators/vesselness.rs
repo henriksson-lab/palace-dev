@@ -1,7 +1,7 @@
-use ash::vk;
 use futures::StreamExt;
 
 use crate::dtypes::StaticElementType;
+use crate::gpu::{Access, Stage};
 use crate::jit::jit;
 use crate::operator::OperatorDescriptor;
 use crate::operators::array::ArrayOperator;
@@ -166,10 +166,10 @@ void main() {
                         entry.chunks.request_gpu(
                             device.id,
                             pos,
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_READ,
-                            },
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ,
+                            ),
                         )
                     }));
 
@@ -217,10 +217,10 @@ void main() {
                     unsafe {
                         gpu_brick_out.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
                         )
                     };
                 }

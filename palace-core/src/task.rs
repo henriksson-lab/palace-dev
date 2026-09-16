@@ -284,6 +284,7 @@ pub struct OpaqueTaskContext<'cref, 'inv> {
     pub(crate) hints: &'cref TaskHints,
     pub(crate) thread_pool: &'cref ThreadSpawner,
     pub(crate) device_contexts: &'cref BTreeMap<DeviceId, DeviceContext>,
+    pub(crate) portable_operator_recorder: Option<&'cref dyn crate::gpu::PortableOperatorRecorder>,
     pub(crate) predicted_preview_tasks: &'cref RefCell<Set<TaskId>>,
     pub(crate) current_task: TaskId,
     pub(crate) current_op: Option<OperatorDescriptor>, //Only present if task originated from an operator
@@ -293,6 +294,15 @@ pub struct OpaqueTaskContext<'cref, 'inv> {
 }
 
 impl<'cref, 'inv> OpaqueTaskContext<'cref, 'inv> {
+    /// The selected portable recorder, if this runtime was constructed with one. Existing
+    /// Vulkan-only operators continue using `preferred_device`; migrated operators must opt in
+    /// explicitly rather than silently changing their storage authority.
+    pub fn portable_operator_recorder(
+        &self,
+    ) -> Option<&'cref dyn crate::gpu::PortableOperatorRecorder> {
+        self.portable_operator_recorder
+    }
+
     pub fn submit<'req, V: 'req>(
         &'req self,
         request: Request<'req, 'inv, V>,
@@ -559,6 +569,59 @@ impl<'cref, 'inv> OpaqueTaskContext<'cref, 'inv> {
 
     pub fn first_device(&self) -> &DeviceContext {
         &self.device_contexts.values().next().unwrap()
+    }
+
+    /// Access a GPU state-cache surface owned by a known producer operator.
+    ///
+    /// Opaque readback tasks use this only for an attachment whose producer has already been
+    /// resolved; callers must still name the exact operator, chunk, and surface layout.
+    pub fn access_state_cache_gpu_for<'a>(
+        &'a self,
+        device: &'a DeviceContext,
+        operator: OperatorId,
+        item: ChunkIndex,
+        name: &str,
+        layout: Layout,
+    ) -> Request<'a, 'inv, crate::storage::gpu::StateCacheResult<'a>> {
+        let base_id = DataId::new(operator, item);
+        let id = DataId(Id::combine(&[base_id.0, Id::hash(name)]));
+
+        let data_descriptor = DataDescriptor {
+            id,
+            longevity: crate::storage::DataLongevity::Cache,
+        };
+        let mut access = Some(
+            device
+                .storage
+                .register_access(device, self.current_frame, id),
+        );
+        let old = device.storage.is_initializing(id);
+
+        Request {
+            type_: RequestType::Allocation(
+                AllocationId::next(),
+                AllocationRequest::VRam(device.id, layout, data_descriptor),
+            ),
+            gen_poll: Box::new(move |_ctx| {
+                Box::new(move || {
+                    access = match device
+                        .storage
+                        .access_initializing_state_cache(access.take().unwrap(), self.current_frame)
+                    {
+                        Ok(r) => {
+                            return Some(if old {
+                                crate::storage::gpu::StateCacheResult::Existing(r)
+                            } else {
+                                crate::storage::gpu::StateCacheResult::New(r)
+                            });
+                        }
+                        Err(acc) => Some(acc),
+                    };
+                    None
+                })
+            }),
+            _marker: Default::default(),
+        }
     }
 
     pub fn device_ctx(&self, id: DeviceId) -> &DeviceContext {
@@ -1063,7 +1126,24 @@ impl<'cref, 'inv, OutputType: ElementType> TaskContext<'cref, 'inv, OutputType> 
         name: &str,
         layout: Layout,
     ) -> Request<'a, 'inv, crate::storage::gpu::StateCacheResult<'a>> {
-        let base_id = DataId::new(self.current_op(), item);
+        self.access_state_cache_gpu_for(device, self.current_op(), item, name, layout)
+    }
+
+    /// Access a GPU state-cache surface owned by a known producer operator.
+    ///
+    /// This is deliberately narrower than arbitrary storage access: callers still supply the
+    /// exact producer `OperatorId`, chunk, name, and layout. It enables a paired readback
+    /// consumer to address an attachment written by the colour operator in the same render
+    /// request without substituting a second render or a display-pixel-derived value.
+    pub fn access_state_cache_gpu_for<'a>(
+        &'a self,
+        device: &'a DeviceContext,
+        operator: OperatorId,
+        item: ChunkIndex,
+        name: &str,
+        layout: Layout,
+    ) -> Request<'a, 'inv, crate::storage::gpu::StateCacheResult<'a>> {
+        let base_id = DataId::new(operator, item);
         let id = DataId(Id::combine(&[base_id.0, Id::hash(name)]));
 
         let data_descriptor = DataDescriptor {

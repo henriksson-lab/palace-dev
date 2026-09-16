@@ -2,7 +2,10 @@ use crate::storage::gpu::Allocator;
 use crate::storage::gpu::MemoryLocation;
 use crate::task::Request;
 use crate::util::IdGenerator;
-use crate::Error;
+use crate::{
+    gpu::{Access, Stage, SubmissionEpoch, SubmissionTracker},
+    Error,
+};
 use ash::ext::debug_utils;
 use ash::khr::push_descriptor;
 use ash::khr::surface as surface_ext;
@@ -33,6 +36,56 @@ pub mod pipeline;
 pub mod shader;
 pub mod state;
 pub mod window;
+
+/// Vulkan is currently the only executor, so it performs the translation from the owned
+/// operator vocabulary at the backend boundary. New backends do not need to inherit `ash` flag
+/// types merely to describe resource intent.
+impl Stage {
+    pub(crate) fn to_vulkan(self) -> vk::PipelineStageFlags2 {
+        let mut flags = vk::PipelineStageFlags2::empty();
+        if self.contains(Stage::COMPUTE_SHADER) {
+            flags |= vk::PipelineStageFlags2::COMPUTE_SHADER;
+        }
+        if self.contains(Stage::TRANSFER) {
+            flags |= vk::PipelineStageFlags2::TRANSFER;
+        }
+        if self.contains(Stage::FRAGMENT_SHADER) {
+            flags |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+        }
+        if self.contains(Stage::COLOR_ATTACHMENT_OUTPUT) {
+            flags |= vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+        }
+        if self.contains(Stage::ALL_COMMANDS) {
+            flags |= vk::PipelineStageFlags2::ALL_COMMANDS;
+        }
+        flags
+    }
+}
+
+impl Access {
+    pub(crate) fn to_vulkan(self) -> vk::AccessFlags2 {
+        let mut flags = vk::AccessFlags2::empty();
+        if self.contains(Access::SHADER_READ) {
+            flags |= vk::AccessFlags2::SHADER_READ;
+        }
+        if self.contains(Access::SHADER_WRITE) {
+            flags |= vk::AccessFlags2::SHADER_WRITE;
+        }
+        if self.contains(Access::TRANSFER_READ) {
+            flags |= vk::AccessFlags2::TRANSFER_READ;
+        }
+        if self.contains(Access::TRANSFER_WRITE) {
+            flags |= vk::AccessFlags2::TRANSFER_WRITE;
+        }
+        if self.contains(Access::MEMORY_READ) {
+            flags |= vk::AccessFlags2::MEMORY_READ;
+        }
+        if self.contains(Access::MEMORY_WRITE) {
+            flags |= vk::AccessFlags2::MEMORY_WRITE;
+        }
+        flags
+    }
+}
 
 const REQUIRED_EXTENSION_NAMES: &[*const std::ffi::c_char] = &[
     debug_utils::NAME.as_ptr(),
@@ -123,7 +176,21 @@ impl VulkanContext {
                 .engine_name(application_name)
                 .api_version(vk::API_VERSION_1_3);
 
-            let layer_names_raw: Vec<*const c_char> = DEFAULT_LAYER_NAMES
+            let available_layers = entry.enumerate_instance_layer_properties()?;
+            let enabled_layers: Vec<_> = DEFAULT_LAYER_NAMES
+                .iter()
+                .filter(|required| {
+                    available_layers.iter().any(|available| {
+                        CStr::from_ptr(available.layer_name.as_ptr()) == **required
+                    })
+                })
+                .collect();
+            if enabled_layers.len() != DEFAULT_LAYER_NAMES.len() {
+                eprintln!(
+                    "Palace Vulkan validation layer is unavailable; continuing without validation"
+                );
+            }
+            let layer_names_raw: Vec<*const c_char> = enabled_layers
                 .iter()
                 .map(|raw_name| raw_name.as_ptr())
                 .collect();
@@ -277,7 +344,7 @@ pub struct CommandBuffer {
     fence: vk::Fence,
     id: CmdBufferSubmissionId,
     functions: DeviceFunctions,
-    oldest_finished_epoch: CmdBufferEpoch,
+    oldest_finished_epoch: SubmissionEpoch,
     used_since: Cell<Option<std::time::Instant>>,
     wait_semaphores: RefCell<Vec<vk::SemaphoreSubmitInfo<'static>>>,
     signal_semaphores: RefCell<Vec<vk::SemaphoreSubmitInfo<'static>>>,
@@ -321,20 +388,9 @@ impl DeviceId {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CmdBufferEpoch(u64);
-
-impl CmdBufferEpoch {
-    /// An epoch that definitely lies in the past
-    fn ancient() -> Self {
-        // Since works because we start the first commandbuffer with epoch 1
-        Self(0)
-    }
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CmdBufferSubmissionId {
     pub device: DeviceId,
-    pub epoch: CmdBufferEpoch,
+    pub epoch: SubmissionEpoch,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -347,6 +403,26 @@ pub struct SrcBarrierInfo {
 pub struct DstBarrierInfo {
     pub stage: vk::PipelineStageFlags2,
     pub access: vk::AccessFlags2,
+}
+
+impl SrcBarrierInfo {
+    /// Transitional constructor for operators migrated to the backend-owned vocabulary.
+    pub fn from_semantics(stage: Stage, access: Access) -> Self {
+        Self {
+            stage: stage.to_vulkan(),
+            access: access.to_vulkan(),
+        }
+    }
+}
+
+impl DstBarrierInfo {
+    /// Transitional constructor for operators migrated to the backend-owned vocabulary.
+    pub fn from_semantics(stage: Stage, access: Access) -> Self {
+        Self {
+            stage: stage.to_vulkan(),
+            access: access.to_vulkan(),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -376,9 +452,9 @@ pub struct DeviceContext {
 
     command_pool: vk::CommandPool,
     available_command_buffers: RefCell<Vec<RawCommandBuffer>>,
-    waiting_command_buffers: RefCell<BTreeMap<CmdBufferEpoch, RawCommandBuffer>>,
+    waiting_command_buffers: RefCell<BTreeMap<SubmissionEpoch, RawCommandBuffer>>,
     current_command_buffer: RefCell<CommandBuffer>,
-    oldest_finished: Cell<CmdBufferEpoch>,
+    oldest_finished: Cell<SubmissionEpoch>,
 
     pub id: DeviceId,
     submission_count: IdGenerator<u64>,
@@ -505,7 +581,7 @@ impl DeviceContext {
 
             // We start epochs at one so that oldest_finished (with value 0) means that none are
             // finished, yet.
-            let oldest_finished = Cell::new(CmdBufferEpoch::ancient());
+            let oldest_finished = Cell::new(SubmissionEpoch::INITIAL);
             let submission_count = IdGenerator::default();
             submission_count.next(); //Throw away id 0;
 
@@ -600,7 +676,7 @@ impl DeviceContext {
             .map(|(index, _memory_type)| index as _)
     }
 
-    pub fn cmd_buffer_completed(&self, epoch: CmdBufferEpoch) -> bool {
+    pub fn cmd_buffer_completed(&self, epoch: SubmissionEpoch) -> bool {
         self.waiting_command_buffers
             .borrow()
             .first_key_value()
@@ -608,11 +684,11 @@ impl DeviceContext {
             .unwrap_or_else(|| self.current_command_buffer.borrow().id.epoch > epoch)
     }
 
-    pub fn current_epoch(&self) -> CmdBufferEpoch {
+    pub fn current_epoch(&self) -> SubmissionEpoch {
         self.current_command_buffer.borrow().id.epoch
     }
 
-    pub fn oldest_finished_epoch(&self) -> CmdBufferEpoch {
+    pub fn oldest_finished_epoch(&self) -> SubmissionEpoch {
         self.oldest_finished.get()
     }
 
@@ -651,13 +727,13 @@ impl DeviceContext {
         RawCommandBuffer { buffer, fence }: RawCommandBuffer,
         id: DeviceId,
         submission_count: &IdGenerator<u64>,
-        oldest_finished_epoch: CmdBufferEpoch,
+        oldest_finished_epoch: SubmissionEpoch,
     ) -> CommandBuffer {
         let submission_id = submission_count.next();
 
         let id = CmdBufferSubmissionId {
             device: id,
-            epoch: CmdBufferEpoch(submission_id),
+            epoch: SubmissionEpoch::new(submission_id),
         };
 
         CommandBuffer {
@@ -683,7 +759,7 @@ impl DeviceContext {
                     device: self.id,
                     epoch: current.id.epoch,
                 };
-                current.id.epoch.0 = self.submission_count.next();
+                current.id.epoch = SubmissionEpoch::new(self.submission_count.next());
                 //println!(
                 //    "{:?} Incrementing unused epoch from {} to {}",
                 //    self.id, prev_epoch.epoch.0, current.id.epoch.0
@@ -788,7 +864,7 @@ impl DeviceContext {
     #[must_use]
     pub fn wait_for_cmd_buffer_completion<'req, 'irrelevant>(
         &'req self,
-        epoch: CmdBufferEpoch,
+        epoch: SubmissionEpoch,
     ) -> Request<'req, 'irrelevant, ()> {
         let id = CmdBufferSubmissionId {
             device: self.id,
@@ -949,6 +1025,20 @@ impl DeviceContext {
     }
 }
 
+impl SubmissionTracker for DeviceContext {
+    fn current_submission_epoch(&self) -> SubmissionEpoch {
+        self.current_epoch()
+    }
+
+    fn oldest_completed_submission_epoch(&self) -> SubmissionEpoch {
+        self.oldest_finished_epoch()
+    }
+
+    fn submission_completed(&self, epoch: SubmissionEpoch) -> bool {
+        self.cmd_buffer_completed(epoch)
+    }
+}
+
 impl Drop for DeviceContext {
     fn drop(&mut self) {
         // Try hard to release tmp_states
@@ -989,5 +1079,61 @@ impl Drop for DeviceContext {
             self.functions.destroy_command_pool(self.command_pool, None);
             self.functions.destroy_device(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn owned_sync_vocabulary_maps_exactly_to_vulkan_flags() {
+        assert_eq!(
+            (Stage::COMPUTE_SHADER | Stage::TRANSFER).to_vulkan(),
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER
+        );
+        assert_eq!(
+            (Access::SHADER_READ | Access::TRANSFER_WRITE).to_vulkan(),
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::TRANSFER_WRITE
+        );
+    }
+
+    #[test]
+    fn every_portable_sync_bit_has_a_vulkan_mapping() {
+        let stages = Stage::COMPUTE_SHADER
+            | Stage::TRANSFER
+            | Stage::FRAGMENT_SHADER
+            | Stage::COLOR_ATTACHMENT_OUTPUT
+            | Stage::ALL_COMMANDS;
+        assert_eq!(
+            stages.to_vulkan(),
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::TRANSFER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::ALL_COMMANDS,
+        );
+
+        let access = Access::SHADER_READ
+            | Access::SHADER_WRITE
+            | Access::TRANSFER_READ
+            | Access::TRANSFER_WRITE
+            | Access::MEMORY_READ
+            | Access::MEMORY_WRITE;
+        assert_eq!(
+            access.to_vulkan(),
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE
+                | vk::AccessFlags2::MEMORY_READ
+                | vk::AccessFlags2::MEMORY_WRITE,
+        );
+    }
+
+    #[test]
+    fn vulkan_executor_implements_the_portable_submission_contract() {
+        fn assert_submission_tracker<T: SubmissionTracker>() {}
+        assert_submission_tracker::<DeviceContext>();
     }
 }

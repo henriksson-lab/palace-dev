@@ -9,12 +9,13 @@ use super::{
 };
 
 use crate::{
-    array::{ImageEmbeddingData, ImageMetaData, PyTensorEmbeddingData, PyTensorMetaData},
+    array::{ImageEmbeddingData, ImageMetaData},
     chunk_utils::{FeedbackTableElement, RequestTable, RequestTableResult, UseTable},
     coordinate::GlobalCoordinate,
     data::Vector,
     dim::*,
     dtypes::StaticElementType,
+    gpu::{Access, Stage},
     mat::Matrix,
     op_descriptor,
     operator::{DataParam, OpaqueOperator, OperatorDescriptor},
@@ -28,6 +29,8 @@ use crate::{
 };
 
 #[cfg(feature = "python")]
+use crate::array::{PyTensorEmbeddingData, PyTensorMetaData};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3_stub_gen::derive::*;
@@ -36,24 +39,24 @@ use pyo3_stub_gen::derive::*;
 #[cfg_attr(feature = "python", gen_stub_pyclass)]
 #[cfg_attr(feature = "python", pyclass)]
 pub struct ImageViewerState {
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub offset: Vector<D2, f32>,
+    #[cfg(not(feature = "python"))]
+    pub offset: Vector<D2, f32>,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
+    pub zoom_level: f32,
+    #[cfg(not(feature = "python"))]
     pub zoom_level: f32,
 }
 
-#[cfg_attr(feature = "python", pymethods)]
 impl ImageViewerState {
-    #[new]
     pub fn new() -> Self {
         Self {
             offset: Vector::fill(0.0),
             zoom_level: 1.0,
         }
-    }
-
-    fn store(&self, py: pyo3::Python, store: &state_link::py::Store) -> pyo3::PyObject {
-        self.store_py(py, store)
     }
 
     pub fn drag(&mut self, delta: Vector<D2, f32>) {
@@ -66,6 +69,19 @@ impl ImageViewerState {
         self.zoom_level *= zoom_change;
 
         self.offset = (self.offset - on) / Vector::fill(zoom_change) + on;
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl ImageViewerState {
+    #[new]
+    fn py_new() -> Self {
+        Self::new()
+    }
+
+    fn store(&self, py: pyo3::Python, store: &state_link::py::Store) -> pyo3::PyObject {
+        self.store_py(py, store)
     }
 
     #[pyo3(name = "projection_mat")]
@@ -172,10 +188,8 @@ pub fn view_image(
             async move {
                 let device = ctx.preferred_device(loc);
 
-                let dst_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                };
+                let dst_info =
+                    DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                 let m_out = result_metadata;
                 let emd_0 = input.levels[0].embedding_data;
@@ -192,7 +206,7 @@ pub fn view_image(
                 let (level_num, level) = crate::operators::sliceviewer::select_level(
                     &input,
                     transform_rw,
-                    &[[0.0, 1.0].into(), [1.0, 0.0].into()],
+                    &[[0.0_f32, 1.0_f32].into(), [1.0_f32, 0.0_f32].into()],
                     **config,
                 );
 
@@ -304,14 +318,8 @@ pub fn view_image(
                 let timed_out = loop {
                     // Make requests visible
                     ctx.submit(device.barrier(
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_WRITE,
-                        },
-                        DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::TRANSFER,
-                            access: vk::AccessFlags2::TRANSFER_READ,
-                        },
+                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
+                        DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
                     ))
                     .await;
 
@@ -330,16 +338,14 @@ pub fn view_image(
                     // Make writes to the request table, use table and page table visible
                     // (including initialization)
                     ctx.submit(device.barrier(
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER
-                                | vk::PipelineStageFlags2::TRANSFER,
-                            access: vk::AccessFlags2::SHADER_WRITE
-                                | vk::AccessFlags2::TRANSFER_WRITE,
-                        },
-                        DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                        },
+                        SrcBarrierInfo::from_semantics(
+                            Stage::COMPUTE_SHADER | Stage::TRANSFER,
+                            Access::SHADER_WRITE | Access::TRANSFER_WRITE,
+                        ),
+                        DstBarrierInfo::from_semantics(
+                            Stage::COMPUTE_SHADER,
+                            Access::SHADER_READ | Access::SHADER_WRITE,
+                        ),
                     ))
                     .await;
 
@@ -379,10 +385,8 @@ pub fn view_image(
                     }
                 };
 
-                let src_info = SrcBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_WRITE,
-                };
+                let src_info =
+                    SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE);
                 if timed_out {
                     unsafe {
                         gpu_brick_out.initialized_version(*ctx, src_info, DataVersionType::Preview)

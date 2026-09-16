@@ -19,6 +19,7 @@ use crate::{
     data::Vector,
     dim::*,
     event::{EventChain, EventStream},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     operators::tensor::TensorOperator,
@@ -501,10 +502,10 @@ fn transistion_image_layout_with_barrier(
         )
         .old_layout(from)
         .new_layout(to)
-        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        .src_access_mask((Access::MEMORY_WRITE | Access::MEMORY_READ).to_vulkan())
+        .dst_access_mask((Access::MEMORY_WRITE | Access::MEMORY_READ).to_vulkan())
+        .src_stage_mask(Stage::ALL_COMMANDS.to_vulkan())
+        .dst_stage_mask(Stage::ALL_COMMANDS.to_vulkan())];
     let dep_info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
 
     device.with_cmd_buffer(|cmd| unsafe {
@@ -842,10 +843,7 @@ void main() {
                         .submit(input.chunks.request_gpu(
                             device.id,
                             pos,
-                            DstBarrierInfo {
-                                stage: vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::TRANSFER_READ,
-                            },
+                            DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
                         ))
                         .await;
 
@@ -1079,10 +1077,7 @@ void main() {
                     unsafe {
                         gpu_brick_out.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::TRANSFER,
-                                access: vk::AccessFlags2::TRANSFER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
                         )
                     };
 

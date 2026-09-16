@@ -1,0 +1,11 @@
+[package]
+name = "palace-shader-spike"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Naga retargeting spike for Palace GLSL/SPIR-V shaders"
+
+[dependencies]
+naga = { version = "30", features = ["spv-in", "wgsl-out", "msl-out"] }
+palace-core = { path = "../palace-core", features = ["python"] }
+shaderc = "0.9"

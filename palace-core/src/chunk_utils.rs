@@ -8,6 +8,7 @@ use crate::{
     data::{ChunkCoordinate, GlobalCoordinate, LocalCoordinate},
     dim::{Dimension, DynDimension},
     dtypes::{DType, ElementType},
+    gpu::{Access, Stage},
     operators::tensor::TensorOperator,
     storage::gpu::{BufferAddress, PageTableHandle, StateCacheHandle, StateCacheResult},
     task::OpaqueTaskContext,
@@ -282,10 +283,7 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
             tensor.chunks.request_gpu(
                 device.id,
                 v.chunk_index(),
-                DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ,
-                },
+                DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ),
             )
         });
         let requested_bricks = ctx.submit(ctx.group(to_request)).await;

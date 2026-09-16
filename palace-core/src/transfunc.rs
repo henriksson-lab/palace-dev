@@ -1,4 +1,3 @@
-use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use crevice::{glsl::GlslStruct, std140::AsStd140};
 use id::Identify;
@@ -9,6 +8,7 @@ use crate::{
     array::ChunkIndex,
     dim::{DynDimension, D4},
     dtypes::StaticElementType,
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{OperatorDescriptor, OperatorNetworkNode},
     operators::{
@@ -142,10 +142,10 @@ void main()
             async move {
                 let device = ctx.preferred_device(loc);
 
-                let access_info = DstBarrierInfo {
-                    stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                };
+                let access_info = DstBarrierInfo::from_semantics(
+                    Stage::COMPUTE_SHADER,
+                    Access::SHADER_READ | Access::SHADER_WRITE,
+                );
                 let m = input.metadata.clone().into_dyn();
 
                 assert_eq!(tf.table.metadata.dimension_in_chunks()[0].raw, 1);
@@ -205,10 +205,10 @@ void main()
                     unsafe {
                         output_chunk.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
                         )
                     };
                 }

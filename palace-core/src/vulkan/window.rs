@@ -5,10 +5,11 @@ use crevice::glsl::GlslStruct;
 use super::pipeline::{DescriptorConfig, GraphicsPipeline, GraphicsPipelineBuilder};
 use super::shader::Shader;
 use super::state::VulkanState;
-use super::{CmdBufferEpoch, DeviceContext, DeviceId, DstBarrierInfo, VulkanContext};
+use super::{DeviceContext, DeviceId, DstBarrierInfo, VulkanContext};
 use crate::array::ChunkIndex;
 use crate::data::{GlobalCoordinate, Vector};
 use crate::dim::*;
+use crate::gpu::SubmissionEpoch;
 use crate::operators::tensor::FrameOperator;
 use crate::storage::DataVersionType;
 use crate::task::OpaqueTaskContext;
@@ -306,7 +307,7 @@ fn create_sync_objects(device: &DeviceContext) -> SyncObjects {
             device.functions().create_semaphore(&semaphore_info, None)
         }
         .unwrap(),
-        last_use_epoch: CmdBufferEpoch::ancient(),
+        last_use_epoch: SubmissionEpoch::INITIAL,
     }
 }
 
@@ -315,7 +316,7 @@ const MAX_FRAMES_IN_FLIGHT: usize = 3;
 struct SyncObjects {
     image_available_semaphore: vk::Semaphore,
     render_finished_semaphore: vk::Semaphore,
-    last_use_epoch: CmdBufferEpoch,
+    last_use_epoch: SubmissionEpoch,
 }
 
 impl SyncObjects {

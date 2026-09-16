@@ -1,14 +1,15 @@
-use ash::vk;
 use derive_more::From;
 use futures::StreamExt;
 use itertools::Itertools;
 use std::hash::Hash;
 
 use crate::{
+    array::TensorMetaData,
     chunk_utils::ChunkCopyPipeline,
     data::{ChunkCoordinate, GlobalCoordinate, LocalCoordinate},
     dim::DynDimension,
-    dtypes::{DType, ElementType},
+    dtypes::{DType, ElementType, StaticElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     storage::DataVersionType,
@@ -18,6 +19,236 @@ use crate::{
 };
 
 use super::tensor::TensorOperator;
+
+/// Copy a logical (possibly padded) chunk into its place in a complete row-major page.
+///
+/// Palace stores edge chunks at their allocated memory dimensions, so only their logical cells
+/// are source data. Keeping this conversion here makes the CPU scheduler use precisely the same
+/// no-padding-as-data rule as `PortableRechunkLayout`.
+pub(crate) fn copy_logical_chunk_into_complete_page<T: Copy>(
+    destination: &mut [Option<T>],
+    source: &[T],
+    complete_dimensions: &[u32],
+    begin: &[u32],
+    logical_dimensions: &[u32],
+    memory_dimensions: &[u32],
+) -> Option<()> {
+    let rank = complete_dimensions.len();
+    if rank == 0
+        || rank > 3
+        || begin.len() != rank
+        || logical_dimensions.len() != rank
+        || memory_dimensions.len() != rank
+    {
+        return None;
+    }
+    let memory_words = memory_dimensions
+        .iter()
+        .try_fold(1_usize, |words, &dimension| {
+            words.checked_mul(dimension as usize)
+        })?;
+    let logical_words = logical_dimensions
+        .iter()
+        .try_fold(1_usize, |words, &dimension| {
+            words.checked_mul(dimension as usize)
+        })?;
+    let complete_words = complete_dimensions
+        .iter()
+        .try_fold(1_usize, |words, &dimension| {
+            words.checked_mul(dimension as usize)
+        })?;
+    if source.len() != memory_words
+        || destination.len() != complete_words
+        || logical_dimensions
+            .iter()
+            .zip(memory_dimensions)
+            .any(|(logical, memory)| logical > memory)
+        || begin
+            .iter()
+            .zip(logical_dimensions)
+            .zip(complete_dimensions)
+            .any(|((begin, logical), complete)| begin.checked_add(*logical) > Some(*complete))
+    {
+        return None;
+    }
+
+    for logical_index in 0..logical_words {
+        let mut remaining = logical_index;
+        let mut source_index = 0_usize;
+        let mut destination_index = 0_usize;
+        let mut source_stride = 1_usize;
+        let mut destination_stride = 1_usize;
+        for axis in (0..rank).rev() {
+            let coordinate = remaining % logical_dimensions[axis] as usize;
+            remaining /= logical_dimensions[axis] as usize;
+            source_index += coordinate * source_stride;
+            destination_index += (begin[axis] as usize + coordinate) * destination_stride;
+            source_stride *= memory_dimensions[axis] as usize;
+            destination_stride *= complete_dimensions[axis] as usize;
+        }
+        destination[destination_index] = Some(source[source_index]);
+    }
+    Some(())
+}
+
+/// Rechunk a bounded CPU source tensor into output chunks through Palace's portable page
+/// contract. The source may span multiple CPU chunks, provided its complete logical tensor fits
+/// one portable page. This keeps the established Vulkan operator intact, but does not depend on
+/// Vulkan storage handles or a selected device.
+///
+pub fn portable_rechunk_cpu<
+    D: DynDimension,
+    T: crate::gpu::PortablePageScalar + crate::storage::Element,
+>(
+    input: TensorOperator<D, StaticElementType<T>>,
+    output_size: TensorMetaData<D>,
+) -> Result<TensorOperator<D, StaticElementType<T>>, crate::Error> {
+    Ok(TensorOperator::with_state(
+        op_descriptor!(),
+        Default::default(),
+        output_size.clone(),
+        (input, DataParam(output_size)),
+        |ctx, positions, _loc, (input, output_size)| {
+            async move {
+                let input_dimensions = input
+                    .metadata
+                    .dimensions
+                    .iter()
+                    .map(|extent| extent.raw)
+                    .collect::<Vec<_>>();
+                let input_words = input_dimensions
+                    .iter()
+                    .try_fold(1_usize, |words, &dimension| {
+                        words.checked_mul(dimension as usize)
+                    })
+                    .ok_or_else(|| {
+                        std::io::Error::other("portable rechunk input page size overflow")
+                    })?;
+                if input_words > crate::gpu::PortableTensorPage::MAX_WORDS {
+                    return Err(std::io::Error::other(
+                        "portable rechunk complete input exceeds one portable page",
+                    )
+                    .into());
+                }
+                let mut complete_input = vec![None; input_words];
+                for index in input.metadata.chunk_indices() {
+                    let chunk = ctx.submit(input.chunks.request(index)).await;
+                    let info = input.metadata.chunk_info(index);
+                    copy_logical_chunk_into_complete_page(
+                        &mut complete_input,
+                        &chunk,
+                        &input_dimensions,
+                        &info
+                            .begin()
+                            .iter()
+                            .map(|coordinate| coordinate.raw)
+                            .collect::<Vec<_>>(),
+                        &info
+                            .logical_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect::<Vec<_>>(),
+                        &info
+                            .mem_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect::<Vec<_>>(),
+                    )
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "portable rechunk source chunk does not match metadata",
+                        )
+                    })?;
+                }
+                let input_page = complete_input
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "portable rechunk source chunks did not cover the input",
+                        )
+                    })?;
+
+                for pos in positions {
+                    let output_info = output_size.chunk_info(pos);
+                    let layout = crate::gpu::PortableRechunkLayout::with_memory_dimensions(
+                        input_dimensions.clone(),
+                        output_info
+                            .begin()
+                            .iter()
+                            .map(|coordinate| coordinate.raw)
+                            .collect(),
+                        output_info
+                            .logical_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                        output_info
+                            .mem_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                    )
+                    .expect("validated output chunk is in the complete input page");
+                    let source_page = crate::gpu::PortableTensorPage::from_scalars(1, &input_page)
+                        .expect("complete input chunk fits the validated portable page");
+                    let output_page = if let Some(recorder) = ctx.portable_operator_recorder() {
+                        let request =
+                            crate::gpu::PortableOperatorRequest::rechunk_nd(1, 2, &layout)
+                                .expect("validated portable layout has non-aliasing owners");
+                        recorder
+                            .record_portable_page(request, source_page)
+                            .map_err(std::io::Error::other)?
+                    } else {
+                        source_page
+                            .rechunk_with(2, &layout)
+                            .expect("validated scalar page matches the rechunk layout")
+                    };
+                    let values = output_page
+                        .to_scalars()
+                        .expect("portable rechunk result remains lossless");
+                    let mut output_page = ctx
+                        .submit(
+                            ctx.alloc_slot_num_elements(pos, values.len())
+                                .unwrap_value(),
+                        )
+                        .await;
+                    let mut output_values = &mut *output_page;
+                    ctx.submit(ctx.spawn_compute(move || {
+                        crate::data::write_slice_uninit(&mut output_values, &values);
+                    }))
+                    .await;
+                    // The full output chunk and portable layout have matching validated sizes.
+                    unsafe { output_page.initialized(*ctx) };
+                }
+                Ok(())
+            }
+            .into()
+        },
+    ))
+}
+
+/// Dynamically typed entry point for the lossless scalar portable rechunk contract.
+/// Callers must first retain their existing path for unsupported/multi-page tensors.
+pub fn portable_rechunk_dynamic<D: DynDimension>(
+    input: TensorOperator<D, DType>,
+    output_size: TensorMetaData<D>,
+) -> Result<TensorOperator<D, DType>, crate::Error> {
+    match input.dtype().scalar {
+        crate::dtypes::ScalarType::U16 if input.dtype().is_scalar() => {
+            let typed: TensorOperator<D, StaticElementType<u16>> = input.try_into()?;
+            Ok(portable_rechunk_cpu(typed, output_size)?.into())
+        }
+        crate::dtypes::ScalarType::U32 if input.dtype().is_scalar() => {
+            let typed: TensorOperator<D, StaticElementType<u32>> = input.try_into()?;
+            Ok(portable_rechunk_cpu(typed, output_size)?.into())
+        }
+        _ => Err(std::io::Error::other(
+            "portable dynamic rechunk requires a scalar u16 or u32 tensor",
+        )
+        .into()),
+    }
+}
 
 #[derive(Copy, Clone, From, Hash, Debug, id::Identify, PartialEq, Eq)]
 pub enum ChunkSize {
@@ -133,10 +364,10 @@ pub fn rechunk<D: DynDimension, T: ElementType>(
                                 input.chunks.request_gpu(
                                     device.id,
                                     *pos,
-                                    DstBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_READ,
-                                    },
+                                    DstBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_READ,
+                                    ),
                                 )
                             }));
 
@@ -213,10 +444,10 @@ pub fn rechunk<D: DynDimension, T: ElementType>(
                     unsafe {
                         gpu_brick_out.initialized(
                             *ctx,
-                            SrcBarrierInfo {
-                                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                access: vk::AccessFlags2::SHADER_WRITE,
-                            },
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
                         )
                     };
                 }
@@ -232,7 +463,10 @@ pub fn rechunk<D: DynDimension, T: ElementType>(
 mod test {
     use super::*;
     use crate::{
-        data::{LocalVoxelPosition, VoxelPosition},
+        array::ChunkIndex,
+        data::{GlobalCoordinate, LocalVoxelPosition, VoxelPosition},
+        dim::D2,
+        operators::tensor::TensorOperator,
         test_util::*,
     };
 
@@ -263,5 +497,177 @@ mod test {
             );
             compare_tensor_fn(output, fill_expected);
         }
+    }
+
+    #[test]
+    fn portable_rechunk_splits_a_complete_cpu_page_into_output_chunks() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 2]);
+        let output = portable_rechunk_cpu(input, output_size).unwrap();
+        let mut runtime = crate::runtime::RunTime::build()
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    let mut values = Vec::new();
+                    for index in 0..output.metadata.num_chunks() {
+                        let page = ctx
+                            .submit(output.chunks.request(ChunkIndex(index as u64)))
+                            .await;
+                        values.extend_from_slice(&page);
+                    }
+                    assert_eq!(values, [0, 1, 2, 3, 4, 5, 6, 7]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_rechunk_zero_fills_partial_edge_chunk_memory() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 3]);
+        let output = portable_rechunk_cpu(input, output_size).unwrap();
+        let mut runtime = crate::runtime::RunTime::build()
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    let mut values = Vec::new();
+                    for index in 0..output.metadata.num_chunks() {
+                        let page = ctx
+                            .submit(output.chunks.request(ChunkIndex(index as u64)))
+                            .await;
+                        values.extend_from_slice(&page);
+                    }
+                    assert_eq!(values, [0, 1, 2, 3, 0, 0, 4, 5, 6, 7, 0, 0]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_rechunk_reassembles_multiple_source_chunks_before_extracting() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let mut split_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        split_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 3]);
+        let split = portable_rechunk_cpu(input, split_size).unwrap();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([2, 3]);
+        let output = portable_rechunk_cpu(split, output_size).unwrap();
+        let mut runtime = crate::runtime::RunTime::build()
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    let mut values = Vec::new();
+                    for index in 0..output.metadata.num_chunks() {
+                        let page = ctx
+                            .submit(output.chunks.request(ChunkIndex(index as u64)))
+                            .await;
+                        values.extend_from_slice(&page);
+                    }
+                    assert_eq!(values, [0, 1, 2, 4, 5, 6, 3, 0, 0, 7, 0, 0]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_dynamic_rechunk_round_trips_the_public_dtype_boundary() {
+        let input: TensorOperator<D2, DType> = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u16).collect(),
+        )
+        .unwrap()
+        .into();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 3]);
+        let output: TensorOperator<D2, StaticElementType<u16>> =
+            portable_rechunk_dynamic(input, output_size)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let mut runtime = crate::runtime::RunTime::build()
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    let mut values = Vec::new();
+                    for index in 0..output.metadata.num_chunks() {
+                        let page = ctx
+                            .submit(output.chunks.request(ChunkIndex(index as u64)))
+                            .await;
+                        values.extend_from_slice(&page);
+                    }
+                    assert_eq!(values, [0, 1, 2, 3, 0, 0, 4, 5, 6, 7, 0, 0]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_dynamic_rechunk_accepts_a_bounded_multi_chunk_source() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as u32).collect(),
+        )
+        .unwrap();
+        let mut split_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        split_size.chunk_size = Vector::<D2, LocalCoordinate>::from([1, 2]);
+        let split: TensorOperator<D2, DType> =
+            portable_rechunk_cpu(input, split_size).unwrap().into();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 4]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([2, 4]);
+        let output: TensorOperator<D2, StaticElementType<u32>> =
+            portable_rechunk_dynamic(split, output_size)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        crate::test_util::compare_tensor_fn(output, |values| {
+            for (value, expected) in values.iter_mut().zip(0_u32..8) {
+                *value = expected;
+            }
+        });
     }
 }

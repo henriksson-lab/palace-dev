@@ -5,13 +5,12 @@ use bytemuck::{Pod, Zeroable};
 use crevice::glsl::GlslStruct;
 
 use crate::{
-    array::{
-        ImageMetaData, PyTensorEmbeddingData, PyTensorMetaData, VolumeEmbeddingData, VolumeMetaData,
-    },
+    array::{ImageMetaData, VolumeEmbeddingData, VolumeMetaData},
     chunk_utils::{FeedbackTableElement, RequestTable, RequestTableResult, UseTable},
     data::{GlobalCoordinate, Matrix, Vector},
     dim::*,
     dtypes::{DType, ElementType, StaticElementType},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor, OperatorNetworkNode},
     operators::tensor::TensorOperator,
@@ -34,6 +33,8 @@ use crate::{
 use id::Identify;
 
 #[cfg(feature = "python")]
+use crate::array::{PyTensorEmbeddingData, PyTensorMetaData};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3_stub_gen::derive::*;
@@ -44,24 +45,26 @@ use super::tensor::{FrameOperator, ImageOperator, LODVolumeOperator};
 #[cfg_attr(feature = "python", gen_stub_pyclass)]
 #[derive(state_link::State, Clone)]
 pub struct TrackballState {
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub eye: Vector<D3, f32>, //Relative to center
+    #[cfg(not(feature = "python"))]
+    pub eye: Vector<D3, f32>, //Relative to center
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub center: Vector<D3, f32>,
+    #[cfg(not(feature = "python"))]
+    pub center: Vector<D3, f32>,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
+    pub up: Vector<D3, f32>,
+    #[cfg(not(feature = "python"))]
     pub up: Vector<D3, f32>,
 }
 
-#[cfg_attr(feature = "python", pymethods)]
-#[cfg_attr(feature = "python", gen_stub_pymethods)]
 impl TrackballState {
-    #[new]
     pub fn new(eye: Vector<D3, f32>, center: Vector<D3, f32>, up: Vector<D3, f32>) -> Self {
         Self { eye, center, up }
-    }
-
-    fn store(&self, py: pyo3::Python, store: &::state_link::py::Store) -> pyo3::PyObject {
-        self.store_py(py, store)
     }
 
     pub fn pan_around(&mut self, delta: Vector<D2, i32>) {
@@ -94,17 +97,43 @@ impl TrackballState {
     }
 }
 
+#[cfg(feature = "python")]
+#[pymethods]
+#[gen_stub_pymethods]
+impl TrackballState {
+    #[new]
+    fn py_new(eye: Vector<D3, f32>, center: Vector<D3, f32>, up: Vector<D3, f32>) -> Self {
+        Self::new(eye, center, up)
+    }
+
+    fn store(&self, py: pyo3::Python, store: &::state_link::py::Store) -> pyo3::PyObject {
+        self.store_py(py, store)
+    }
+}
+
 #[derive(Clone, state_link::State)]
 #[cfg_attr(feature = "python", pyclass)]
 #[cfg_attr(feature = "python", gen_stub_pyclass)]
 pub struct CameraState {
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub fov: f32,
+    #[cfg(not(feature = "python"))]
+    pub fov: f32,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub trackball: TrackballState,
+    #[cfg(not(feature = "python"))]
+    pub trackball: TrackballState,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub near_plane: f32,
+    #[cfg(not(feature = "python"))]
+    pub near_plane: f32,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
+    pub far_plane: f32,
+    #[cfg(not(feature = "python"))]
     pub far_plane: f32,
 }
 impl CameraState {
@@ -118,7 +147,7 @@ impl CameraState {
 
         let eye = [dist, 0.0, 0.0].into();
         let center = real_size.scale(0.5);
-        let up = [0.0, 1.0, 0.0].into();
+        let up = [0.0_f32, 1.0, 0.0].into();
 
         let near_plane = embedding_data.spacing.hmin();
         let far_plane = 20.0 * dist;
@@ -133,10 +162,7 @@ impl CameraState {
     }
 }
 
-#[cfg_attr(feature = "python", pymethods)]
-#[cfg_attr(feature = "python", gen_stub_pymethods)]
 impl CameraState {
-    #[new]
     pub fn new(trackball: TrackballState, fov: f32, near_plane: f32, far_plane: f32) -> Self {
         Self {
             trackball,
@@ -144,6 +170,28 @@ impl CameraState {
             near_plane,
             far_plane,
         }
+    }
+
+    pub fn projection_mat(&self, size: Vector<D2, GlobalCoordinate>) -> Matrix<D4, f32> {
+        let perspective: Matrix<D4, f32> = cgmath::perspective(
+            cgmath::Deg(self.fov),
+            size.x().raw as f32 / size.y().raw as f32,
+            self.near_plane,
+            self.far_plane,
+        )
+        .into();
+        let matrix = perspective * &self.trackball.view_mat();
+        matrix
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+#[gen_stub_pymethods]
+impl CameraState {
+    #[new]
+    fn py_new(trackball: TrackballState, fov: f32, near_plane: f32, far_plane: f32) -> Self {
+        Self::new(trackball, fov, near_plane, far_plane)
     }
 
     #[staticmethod]
@@ -162,18 +210,6 @@ impl CameraState {
 
     fn store(&self, py: pyo3::Python, store: &state_link::py::Store) -> pyo3::PyObject {
         self.store_py(py, store)
-    }
-
-    pub fn projection_mat(&self, size: Vector<D2, GlobalCoordinate>) -> Matrix<D4, f32> {
-        let perspective: Matrix<D4, f32> = cgmath::perspective(
-            cgmath::Deg(self.fov),
-            size.x().raw as f32 / size.y().raw as f32,
-            self.near_plane,
-            self.far_plane,
-        )
-        .into();
-        let matrix = perspective * &self.trackball.view_mat();
-        matrix
     }
 }
 
@@ -378,14 +414,11 @@ pub fn entry_exit_points(
                     };
                 });
                 ctx.submit(device.barrier(
-                    SrcBarrierInfo {
-                        stage: vk::PipelineStageFlags2::TRANSFER,
-                        access: vk::AccessFlags2::TRANSFER_WRITE,
-                    },
-                    DstBarrierInfo {
-                        stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                    },
+                    SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
+                    DstBarrierInfo::from_semantics(
+                        Stage::FRAGMENT_SHADER,
+                        Access::SHADER_READ | Access::SHADER_WRITE,
+                    ),
                 ))
                 .await;
 
@@ -453,14 +486,11 @@ pub fn entry_exit_points(
                 // Fix entry points in case the camera is inside the volume:
 
                 ctx.submit(device.barrier(
-                    SrcBarrierInfo {
-                        stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        access: vk::AccessFlags2::SHADER_WRITE,
-                    },
-                    DstBarrierInfo {
-                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        access: vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                    },
+                    SrcBarrierInfo::from_semantics(Stage::FRAGMENT_SHADER, Access::SHADER_WRITE),
+                    DstBarrierInfo::from_semantics(
+                        Stage::COMPUTE_SHADER,
+                        Access::SHADER_READ | Access::SHADER_WRITE,
+                    ),
                 ))
                 .await;
 
@@ -486,10 +516,7 @@ pub fn entry_exit_points(
                 unsafe {
                     gpu_brick_out.initialized(
                         *ctx,
-                        SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_WRITE,
-                        },
+                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
                     )
                 };
 
@@ -538,24 +565,46 @@ impl Shading {
 #[cfg_attr(feature = "python", pyclass)]
 #[derive(state_link::State, Clone, Copy, Debug, Identify)]
 pub struct RaycasterConfig {
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub lod_coarseness: f32,
+    #[cfg(not(feature = "python"))]
+    pub lod_coarseness: f32,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub preview_lod_coarseness_modifier: f32,
+    #[cfg(not(feature = "python"))]
+    pub preview_lod_coarseness_modifier: f32,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub oversampling_factor: f32,
+    #[cfg(not(feature = "python"))]
+    pub oversampling_factor: f32,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub compositing_mode: CompositingMode,
+    #[cfg(not(feature = "python"))]
+    pub compositing_mode: CompositingMode,
+    #[cfg(feature = "python")]
     #[pyo3(get, set)]
+    pub shading: Shading,
+    #[cfg(not(feature = "python"))]
     pub shading: Shading,
 }
 
-#[cfg_attr(feature = "python", gen_stub_pymethods)]
-#[cfg_attr(feature = "python", pymethods)]
 impl RaycasterConfig {
-    #[new]
     pub fn new() -> Self {
         Default::default()
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+#[gen_stub_pymethods]
+impl RaycasterConfig {
+    #[new]
+    fn py_new() -> Self {
+        Self::new()
     }
 
     fn store(&self, py: pyo3::Python, store: &state_link::py::Store) -> pyo3::PyObject {
@@ -816,6 +865,27 @@ pub fn raycast<E: ElementType>(
                             *progress_state = RaycastingState::Empty.into();
                         });
                     });
+                    let state_depth = ctx
+                        .submit(ctx.access_state_cache_gpu(
+                            device,
+                            pos,
+                            "state_depth",
+                            Layout::array::<f32>(m_out.chunk_size.hmul()).unwrap(),
+                        ))
+                        .await;
+                    let state_depth = state_depth.init(|v| {
+                        device.with_cmd_buffer(|cmd| unsafe {
+                            device.functions().cmd_fill_buffer(
+                                cmd.raw(),
+                                v.buffer,
+                                0,
+                                vk::WHOLE_SIZE,
+                                0x7F80_0000,
+                            );
+                            // Reset state if we lose cache.
+                            *progress_state = RaycastingState::Empty.into();
+                        });
+                    });
                     let out_info = m_out.chunk_info(pos);
 
                     let request_table_size = 2048;
@@ -917,10 +987,10 @@ pub fn raycast<E: ElementType>(
                         };
                         let request_batch_size = &mut request_batch_size[0];
 
-                        let dst_info = DstBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_READ,
-                        };
+                        let dst_info = DstBarrierInfo::from_semantics(
+                            Stage::COMPUTE_SHADER,
+                            Access::SHADER_READ,
+                        );
 
                         let eep = ctx
                             .submit(
@@ -1029,17 +1099,14 @@ pub fn raycast<E: ElementType>(
                             'outer: loop {
                                 // Make requests visible
                                 ctx.submit(device.barrier(
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_WRITE
-                                            | vk::AccessFlags2::SHADER_READ,
-                                    },
-                                    DstBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::TRANSFER
-                                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::TRANSFER_READ
-                                            | vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_WRITE | Access::SHADER_READ,
+                                    ),
+                                    DstBarrierInfo::from_semantics(
+                                        Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                                        Access::TRANSFER_READ | Access::SHADER_WRITE,
+                                    ),
                                 ))
                                 .await;
 
@@ -1074,17 +1141,14 @@ pub fn raycast<E: ElementType>(
 
                                 // Make writes to the request table visible (including initialization)
                                 ctx.submit(device.barrier(
-                                    SrcBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::TRANSFER
-                                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::TRANSFER_WRITE
-                                            | vk::AccessFlags2::SHADER_WRITE,
-                                    },
-                                    DstBarrierInfo {
-                                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                        access: vk::AccessFlags2::SHADER_READ
-                                            | vk::AccessFlags2::SHADER_WRITE,
-                                    },
+                                    SrcBarrierInfo::from_semantics(
+                                        Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                                        Access::TRANSFER_WRITE | Access::SHADER_WRITE,
+                                    ),
+                                    DstBarrierInfo::from_semantics(
+                                        Stage::COMPUTE_SHADER,
+                                        Access::SHADER_READ | Access::SHADER_WRITE,
+                                    ),
                                 ))
                                 .await;
 
@@ -1097,6 +1161,7 @@ pub fn raycast<E: ElementType>(
                                         &*lod_data_gpu,
                                         &state_ray,
                                         &state_img,
+                                        &state_depth,
                                         &tf_data_gpu,
                                     ]);
 
@@ -1159,10 +1224,8 @@ pub fn raycast<E: ElementType>(
                         global_progress_state.mark_preview_not_done();
                     }
 
-                    let src_info = SrcBarrierInfo {
-                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        access: vk::AccessFlags2::SHADER_WRITE,
-                    };
+                    let src_info =
+                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE);
 
                     if matches!(progress_state.unpack(), RaycastingState::Done) {
                         unsafe { gpu_brick_out.initialized(*ctx, src_info) };

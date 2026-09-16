@@ -1,4 +1,3 @@
-use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use crevice::glsl::GlslStruct;
 use id::Identify;
@@ -8,6 +7,7 @@ use crate::{
     data::{PixelPosition, Vector},
     dim::*,
     event::{EventChain, EventStream},
+    gpu::{Access, Stage},
     op_descriptor,
     operator::{DataParam, OperatorDescriptor},
     operators::tensor::TensorOperator,
@@ -182,10 +182,8 @@ void main()
 
                     let device = ctx.preferred_device(loc);
 
-                    let access_info = DstBarrierInfo {
-                        stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        access: vk::AccessFlags2::SHADER_READ,
-                    };
+                    let access_info =
+                        DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
                     let m_l = input_l.metadata;
                     let m_r = input_r.metadata;
@@ -244,10 +242,13 @@ void main()
                     });
 
                     unsafe {
-                        gpu_brick_out.initialized(*ctx, SrcBarrierInfo {
-                            stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                            access: vk::AccessFlags2::SHADER_WRITE,
-                        })
+                        gpu_brick_out.initialized(
+                            *ctx,
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE,
+                            ),
+                        )
                     };
 
                     Ok(())
