@@ -1,3 +1,4 @@
+use ash::vk;
 use derive_more::From;
 use futures::StreamExt;
 use itertools::Itertools;
@@ -375,6 +376,7 @@ pub fn rechunk<D: DynDimension, T: ElementType>(
                             brick_requests,
                             (
                                 reuse_res.request,
+                                reuse_res.new,
                                 pos,
                                 in_brick_positions_to_fill,
                                 tile_done,
@@ -383,19 +385,48 @@ pub fn rechunk<D: DynDimension, T: ElementType>(
                     })
                     .then_req_with_data(
                         *ctx,
-                        |(in_bricks, (out_request, pos, in_brick_positions_to_fill, tile_done))| {
+                        |(
+                            in_bricks,
                             (
                                 out_request,
-                                (in_bricks, pos, in_brick_positions_to_fill, tile_done),
+                                output_is_new,
+                                pos,
+                                in_brick_positions_to_fill,
+                                tile_done,
+                            ),
+                        )| {
+                            (
+                                out_request,
+                                (
+                                    in_bricks,
+                                    output_is_new,
+                                    pos,
+                                    in_brick_positions_to_fill,
+                                    tile_done,
+                                ),
                             )
                         },
                     );
 
                 while let Some((
                     gpu_brick_out,
-                    (intersecting_bricks, pos, in_brick_positions, mut tile_done),
+                    (intersecting_bricks, output_is_new, pos, in_brick_positions, mut tile_done),
                 )) = stream.next().await
                 {
+                    if output_is_new {
+                        // A fresh edge destination has no prior tile state. Make its uncovered
+                        // allocation padding deterministic before overlap copies; on reuse the
+                        // cached completed tiles intentionally remain intact.
+                        device.with_cmd_buffer(|cmd| unsafe {
+                            device.functions().cmd_fill_buffer(
+                                cmd.raw(),
+                                gpu_brick_out.buffer,
+                                0,
+                                vk::WHOLE_SIZE,
+                                0,
+                            );
+                        });
+                    }
                     let out_info = m_out.chunk_info(pos);
 
                     let out_begin = out_info.begin();
@@ -424,7 +455,6 @@ pub fn rechunk<D: DynDimension, T: ElementType>(
 
                         let out_chunk_begin = out_info.in_chunk(&overlap_begin);
 
-                        //TODO initialization of outside regions
                         unsafe {
                             pipeline.run(
                                 device,
@@ -497,6 +527,36 @@ mod test {
             );
             compare_tensor_fn(output, fill_expected);
         }
+    }
+
+    #[test]
+    fn rechunk_gpu_zero_fills_new_edge_chunk_memory() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([2, 4]),
+            (0..8).map(|value| value as f32).collect(),
+        )
+        .unwrap();
+        let output = rechunk(
+            input,
+            Vector::<D2, LocalCoordinate>::from([1, 3]).into_elem(),
+        );
+        let mut runtime = crate::runtime::RunTime::build()
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    // Chunk one is `[row 0, column block 1]`: only scalar 3 is in volume;
+                    // its two allocated trailing cells must not expose fresh GPU memory.
+                    let edge = ctx.submit(output.chunks.request(ChunkIndex(1))).await;
+                    assert_eq!(&*edge, [3.0, 0.0, 0.0]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
     }
 
     #[test]

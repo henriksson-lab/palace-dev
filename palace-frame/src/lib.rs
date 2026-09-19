@@ -14,15 +14,17 @@ use palace_core::{
     operators::{
         self,
         raycaster::{
-            entry_exit_points, raycast, CameraState, CompositingMode, RaycasterConfig, Shading,
+            entry_exit_points, raycast, CameraState, CompositingMode, RaycasterConfig,
         },
         rechunk::{rechunk, ChunkSize},
         sliceviewer::{render_slice, slice_projection_mat, RenderConfig2D},
         tensor::LODVolumeOperator,
     },
     runtime::RunTime,
-    transfunc::TransFuncOperator,
 };
+pub use palace_core::operators::raycaster::Shading;
+pub use palace_core::transfunc::TransFuncOperator;
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameSize {
@@ -251,6 +253,26 @@ pub fn render_synthetic_orthogonal_at_rgba(
     )
 }
 
+/// Deterministic linked-pane fixture using Palace's red ramp. This is intentionally exposed for
+/// portable-renderer comparison tests: unlike the grey fixture it proves colour and opacity
+/// transfer semantics as well as coordinate order.
+pub fn render_synthetic_orthogonal_red_ramp_at_rgba(
+    volume_size: u32,
+    frame_size: FrameSize,
+    crosshair: [u32; 3],
+) -> Result<[palace_png::RgbaFrame; 3], FrameError> {
+    let metadata = VolumeMetaData {
+        dimensions: VoxelPosition::fill(volume_size.into()),
+        chunk_size: LocalVoxelPosition::fill(32.into()),
+    };
+    render_orthogonal_rgba_with_transfer(
+        operators::procedural::ball(metadata, Default::default()),
+        frame_size,
+        crosshair,
+        TransFuncOperator::red_ramp(0.0, 1.0),
+    )
+}
+
 /// Render three centre planes of an authorized local Palace Zarr source.
 pub fn render_local_zarr_orthogonal_png(
     root: impl AsRef<Path>,
@@ -303,6 +325,20 @@ fn render_orthogonal_rgba(
     frame_size: FrameSize,
     crosshair: [u32; 3],
 ) -> Result<[palace_png::RgbaFrame; 3], FrameError> {
+    render_orthogonal_rgba_with_transfer(
+        volume,
+        frame_size,
+        crosshair,
+        TransFuncOperator::grey_ramp(0.0, 1.0),
+    )
+}
+
+fn render_orthogonal_rgba_with_transfer(
+    volume: LODVolumeOperator<StaticElementType<f32>>,
+    frame_size: FrameSize,
+    crosshair: [u32; 3],
+    transfer: TransFuncOperator,
+) -> Result<[palace_png::RgbaFrame; 3], FrameError> {
     let image_metadata = ImageMetaData {
         dimensions: [frame_size.height, frame_size.width].into(),
         chunk_size: Vector::fill(512.into()),
@@ -326,7 +362,7 @@ fn render_orthogonal_rgba(
             image_metadata.into(),
             projection,
             None,
-            TransFuncOperator::grey_ramp(0.0, 1.0),
+            transfer.clone(),
             RenderConfig2D::default(),
         )?;
         frames.push(render_frame_rgba(frame)?);
@@ -492,10 +528,58 @@ fn render_volume_with_camera_attachments(
     )?)
 }
 
+/// The rendering choices [`render_local_zarr_with_camera_attachments`] fixes.
+///
+/// The server path renders one thing — Phong-shaded, `red_ramp(0, 1)`, Palace's own level
+/// selection — and that is what its callers rely on. A comparison against another renderer needs
+/// each of those under control: shading off, the same transfer table on both sides, and the finest
+/// level forced (`lod_coarseness == 0.0` makes the raycaster's per-sample level walk stop at level
+/// zero). The default reproduces the server path exactly.
+#[derive(Clone)]
+pub struct CameraRenderOptions {
+    pub shading: Shading,
+    pub transfer: TransFuncOperator,
+    pub lod_coarseness: f32,
+}
+
+impl Default for CameraRenderOptions {
+    fn default() -> Self {
+        Self {
+            shading: Shading::Phong,
+            transfer: TransFuncOperator::red_ramp(0.0, 1.0),
+            lod_coarseness: 1.0,
+        }
+    }
+}
+
+/// [`render_local_zarr_with_camera_attachments`] with explicit [`CameraRenderOptions`].
+pub fn render_local_zarr_with_camera_attachments_using(
+    root: impl AsRef<Path>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+    options: CameraRenderOptions,
+) -> Result<palace_png::FrameAttachments, FrameError> {
+    render_frame_attachments(render_volume_with_camera_frame_using(
+        load_local_zarr_volume(root)?,
+        frame_size,
+        controls,
+        options,
+    )?)
+}
+
 fn render_volume_with_camera_frame(
     volume: LODVolumeOperator<StaticElementType<f32>>,
     frame_size: FrameSize,
     controls: CameraControls,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    render_volume_with_camera_frame_using(volume, frame_size, controls, Default::default())
+}
+
+fn render_volume_with_camera_frame_using(
+    volume: LODVolumeOperator<StaticElementType<f32>>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+    options: CameraRenderOptions,
 ) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
     let camera = camera_for_volume(
         volume.fine_metadata(),
@@ -514,15 +598,121 @@ fn render_volume_with_camera_frame(
     );
     let mut config = RaycasterConfig::default();
     config.compositing_mode = CompositingMode::DVR;
-    config.shading = Shading::Phong;
-    let frame = raycast(
-        volume,
-        entry_exit,
-        None,
-        TransFuncOperator::red_ramp(0.0, 1.0),
-        config,
-    )?;
+    config.shading = options.shading;
+    config.lod_coarseness = options.lod_coarseness;
+    let frame = raycast(volume, entry_exit, None, options.transfer, config)?;
     Ok(frame)
+}
+
+/// Reconstruct the fitted Palace camera ray from a volume's geometry alone.
+///
+/// [`camera_ray_for_local_zarr`] opens the file to obtain this geometry, and that open is
+/// three-dimensional: a dataset carrying a channel axis fails its `try_into_static` conversion and
+/// cannot be opened that way at all. The camera itself only needs the volume's ZYX dimensions and
+/// physical spacing, so a caller that already knows them — the portable route derives both from
+/// its own admitted layer — can bypass the open entirely and work for multi-channel sources.
+///
+/// Chunk size does not influence the fitted camera; it is set to the whole volume here, and the
+/// equivalence test pins that by comparing against the file-opening path on a chunked fixture.
+pub fn camera_ray_for_geometry(
+    dimensions_zyx: [u32; 3],
+    spacing_zyx: [f32; 3],
+    frame_size: FrameSize,
+    controls: CameraControls,
+    pixel: [u32; 2],
+) -> Result<CameraRay, FrameError> {
+    let metadata = volume_metadata_for_geometry(dimensions_zyx);
+    let embedding = palace_core::array::VolumeEmbeddingData {
+        spacing: spacing_zyx.into(),
+    };
+    camera_ray_for_volume(metadata, embedding, frame_size, controls, pixel)
+}
+
+/// Every pixel's fitted camera ray for one frame, in row-major top-left order.
+///
+/// [`camera_ray_for_geometry`] refits the whole camera per call, which is fine for a pick but is
+/// the dominant cost of a frame: measured at 256x192 it was 344 ms of a 552 ms portable frame,
+/// about 7 microseconds per pixel, purely re-deriving the same camera 49 152 times. The camera
+/// depends only on the volume geometry, the frame extent and the controls, so it is fitted once
+/// here and each pixel costs a few vector operations.
+///
+/// The per-pixel arithmetic is identical to the single-ray path, and an equivalence test requires
+/// both to agree exactly.
+pub fn camera_rays_for_geometry(
+    dimensions_zyx: [u32; 3],
+    spacing_zyx: [f32; 3],
+    frame_size: FrameSize,
+    controls: CameraControls,
+) -> Result<Vec<CameraRay>, FrameError> {
+    camera_rays_for_volume(
+        volume_metadata_for_geometry(dimensions_zyx),
+        palace_core::array::VolumeEmbeddingData {
+            spacing: spacing_zyx.into(),
+        },
+        frame_size,
+        controls,
+    )
+}
+
+/// Every pixel's fitted camera ray for an authorized local Zarr source, opening it **once**.
+///
+/// [`camera_ray_for_local_zarr`] opens the dataset on every call, so building a frame's ray table
+/// with it opens the same Zarr once per pixel. That is the correct shape for a single pick and a
+/// pathological one for a frame.
+pub fn camera_rays_for_local_zarr(
+    root: impl AsRef<Path>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+) -> Result<Vec<CameraRay>, FrameError> {
+    let volume = load_local_zarr_volume(root)?;
+    camera_rays_for_volume(
+        volume.fine_metadata(),
+        volume.fine_embedding_data(),
+        frame_size,
+        controls,
+    )
+}
+
+fn camera_rays_for_volume(
+    metadata: VolumeMetaData,
+    embedding: palace_core::array::VolumeEmbeddingData,
+    frame_size: FrameSize,
+    controls: CameraControls,
+) -> Result<Vec<CameraRay>, FrameError> {
+    let camera = camera_for_volume(metadata, embedding, controls)?;
+    let origin = camera.trackball.eye + camera.trackball.center;
+    let forward = (-camera.trackball.eye).normalized();
+    let right = forward.cross(camera.trackball.up).normalized();
+    let up = right.cross(forward).normalized();
+    let focal_scale = (camera.fov.to_radians() * 0.5).tan();
+    let aspect = frame_size.width as f32 / frame_size.height as f32;
+    let origin = [origin[0], origin[1], origin[2]];
+    let count = (frame_size.width as usize) * (frame_size.height as usize);
+    let mut rays = Vec::with_capacity(count);
+    for y in 0..frame_size.height {
+        let vertical = 1.0 - (2.0 * (y as f32 + 0.5) / frame_size.height as f32);
+        for x in 0..frame_size.width {
+            let horizontal = (2.0 * (x as f32 + 0.5) / frame_size.width as f32) - 1.0;
+            let direction = (forward
+                + right.scale(horizontal * aspect * focal_scale)
+                + up.scale(vertical * focal_scale))
+            .normalized();
+            rays.push(CameraRay {
+                origin,
+                direction: [direction[0], direction[1], direction[2]],
+            });
+        }
+    }
+    Ok(rays)
+}
+
+fn volume_metadata_for_geometry(dimensions_zyx: [u32; 3]) -> VolumeMetaData {
+    let dimensions = dimensions_zyx.map(palace_core::coordinate::GlobalCoordinate::from);
+    let chunk = dimensions_zyx.map(palace_core::coordinate::LocalCoordinate::from);
+    VolumeMetaData {
+        dimensions: VoxelPosition::from(dimensions),
+        chunk_size: LocalVoxelPosition::from(chunk),
+    }
 }
 
 fn camera_for_volume(
@@ -760,6 +950,97 @@ mod tests {
         assert!((projection.ray_distance - 5.0).abs() < 1e-4);
     }
 
+    /// Entry and exit distances of a camera ray through the axis-aligned box `[0, size]` in the
+    /// camera's own frame — the frame [`camera_rays_for_geometry`] reports in, and the one the
+    /// entry/exit pass measures the eye distance in.
+    fn box_crossing(ray: &CameraRay, size_zyx: [f32; 3]) -> Option<(f32, f32)> {
+        let mut near = 0.0_f32;
+        let mut far = f32::INFINITY;
+        for axis in 0..3 {
+            let direction = ray.direction[axis];
+            if direction.abs() < 1e-12 {
+                if ray.origin[axis] < 0.0 || ray.origin[axis] > size_zyx[axis] {
+                    return None;
+                }
+                continue;
+            }
+            let first = (0.0 - ray.origin[axis]) / direction;
+            let second = (size_zyx[axis] - ray.origin[axis]) / direction;
+            near = near.max(first.min(second));
+            far = far.min(first.max(second));
+        }
+        (far >= near).then_some((near, far))
+    }
+
+    /// The first-opacity attachment is a distance **from the camera**, which is what
+    /// `newvolim-render`'s `RayDistanceF32` contract and [`project_point_for_volume`] assume.
+    ///
+    /// The raycaster marches from the volume's entry point with `t == 0` there, and until the
+    /// entry/exit pass started recording each entry point's camera distance it reported that
+    /// entry-relative `t` unchanged: on the fixture the centre pixel read `0.58` where the camera
+    /// sits `67.3` from the front face. Every finite distance must lie within its own ray's
+    /// crossing of the volume box, which an entry-relative value never does.
+    #[test]
+    fn local_zarr_first_opacity_distance_is_measured_from_the_camera() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+        if !root.is_dir() {
+            return;
+        }
+        let size = FrameSize::new(32, 24).unwrap();
+        let controls = CameraControls::default();
+        let rays = camera_rays_for_local_zarr(&root, size, controls).unwrap();
+        let attachments =
+            render_local_zarr_with_camera_attachments(&root, size, controls).unwrap();
+        let depth = attachments.ray_distance().unwrap();
+        let box_zyx = [32.0 * 0.29, 128.0 * 0.26, 128.0 * 0.26];
+        let mut finite = 0_usize;
+        let mut closest_behind_entry = f32::INFINITY;
+        for (pixel, &distance) in depth.distances().iter().enumerate() {
+            if !distance.is_finite() {
+                continue;
+            }
+            finite += 1;
+            let (near, far) = box_crossing(&rays[pixel], box_zyx)
+                .expect("a finite first-opacity distance implies the ray crosses the volume");
+            assert!(
+                distance >= near - 1e-3 && distance <= far + 1e-3,
+                "pixel {pixel}: first-opacity distance {distance} lies outside its ray's \
+                 [{near}, {far}] crossing of the volume"
+            );
+            closest_behind_entry = closest_behind_entry.min(distance - near);
+        }
+        assert!(finite > 0, "the fixture paints volume");
+        // Foreground begins right behind the front face on at least one ray; a systematic offset
+        // (the wrong frame, a double-counted entry distance) would push every value away from it.
+        assert!(
+            closest_behind_entry < 4.0 * 0.29,
+            "the nearest first-opacity sample sits {closest_behind_entry} behind its entry face"
+        );
+    }
+
+    /// Same contract on the procedural ball, whose geometry is known: it touches the box faces at
+    /// their centres, so the centre ray's first contributing sample is at (or a voxel or two
+    /// behind) the front face, at the camera's distance to that face.
+    #[test]
+    fn synthetic_first_opacity_distance_is_measured_from_the_camera() {
+        let size = FrameSize::new(16, 12).unwrap();
+        let attachments = render_synthetic_attachments(16, size).unwrap();
+        let depth = attachments.ray_distance().unwrap();
+        let rays =
+            camera_rays_for_geometry([16, 16, 16], [1.0; 3], size, CameraControls::default())
+                .unwrap();
+        let pixel = 6 * 16 + 8;
+        let distance = depth.distances()[pixel];
+        assert!(distance.is_finite(), "the centre ray meets the ball");
+        let (near, _) = box_crossing(&rays[pixel], [16.0; 3]).unwrap();
+        assert!(
+            distance >= near - 1e-3 && distance <= near + 3.0,
+            "centre pixel: first-opacity distance {distance} against a front face {near} from \
+             the camera"
+        );
+    }
+
     #[test]
     fn synthetic_rgba_readback_has_a_complete_frame() {
         let frame = render_synthetic_rgba(16, FrameSize::new(16, 12).unwrap()).unwrap();
@@ -794,4 +1075,180 @@ mod tests {
             "the opaque synthetic ball must produce at least one first-opacity distance"
         );
     }
+
+    /// The geometry-only camera must be the *same* camera the file-opening path fits, or the
+    /// portable route's rays would silently disagree with every ray-dependent contract built on
+    /// it — picking, depth, and annotation projection.
+    ///
+    /// The fixture is chunked 8x32x32 while the geometry path declares a single whole-volume
+    /// chunk, so passing this also pins that chunk size does not influence the fitted camera.
+    #[test]
+    fn geometry_camera_rays_match_the_file_opening_path() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+        if !root.is_dir() {
+            return;
+        }
+        let frame_size = FrameSize::new(21, 13).unwrap();
+        // Level zero is 32x128x128 ZYX at 0.29x0.26x0.26 micrometre spacing.
+        let dimensions = [32, 128, 128];
+        let spacing = [0.29, 0.26, 0.26];
+        for controls in [
+            CameraControls::default(),
+            CameraControls {
+                orbit_delta: [7, -3],
+                zoom: 1.0,
+            },
+            CameraControls {
+                orbit_delta: [0, 0],
+                zoom: 1.4,
+            },
+        ] {
+            for pixel in [[0, 0], [20, 12], [10, 6], [3, 11]] {
+                let opened =
+                    camera_ray_for_local_zarr(&root, frame_size, controls, pixel).unwrap();
+                let derived =
+                    camera_ray_for_geometry(dimensions, spacing, frame_size, controls, pixel)
+                        .unwrap();
+                assert_eq!(
+                    opened.origin, derived.origin,
+                    "origin diverged at {pixel:?} for {controls:?}"
+                );
+                assert_eq!(
+                    opened.direction, derived.direction,
+                    "direction diverged at {pixel:?} for {controls:?}"
+                );
+            }
+        }
+        // The pixel bound is still enforced without opening anything.
+        assert!(
+            camera_ray_for_geometry(
+                dimensions,
+                spacing,
+                frame_size,
+                CameraControls::default(),
+                [21, 0]
+            )
+            .is_err()
+        );
+    }
+
+    /// Fitting the camera once per frame must not change a single ray.
+    #[test]
+    fn batched_camera_rays_match_the_per_pixel_path_exactly() {
+        let frame_size = FrameSize::new(23, 11).unwrap();
+        let dimensions = [32, 128, 128];
+        let spacing = [0.29, 0.26, 0.26];
+        for controls in [
+            CameraControls::default(),
+            CameraControls {
+                orbit_delta: [5, -9],
+                zoom: 1.0,
+            },
+            CameraControls {
+                orbit_delta: [0, 0],
+                zoom: 0.7,
+            },
+        ] {
+            let batched =
+                camera_rays_for_geometry(dimensions, spacing, frame_size, controls).unwrap();
+            assert_eq!(batched.len(), 23 * 11);
+            for y in 0..frame_size.height {
+                for x in 0..frame_size.width {
+                    let single =
+                        camera_ray_for_geometry(dimensions, spacing, frame_size, controls, [x, y])
+                            .unwrap();
+                    let index = (y as usize) * frame_size.width as usize + x as usize;
+                    assert_eq!(batched[index].origin, single.origin, "origin at {x},{y}");
+                    assert_eq!(
+                        batched[index].direction, single.direction,
+                        "direction at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Opening the dataset once per frame must not change a single ray.
+    #[test]
+    fn batched_local_zarr_rays_match_the_per_pixel_path_exactly() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+        if !root.is_dir() {
+            return;
+        }
+        let frame_size = FrameSize::new(17, 9).unwrap();
+        for controls in [
+            CameraControls::default(),
+            CameraControls {
+                orbit_delta: [-4, 6],
+                zoom: 1.0,
+            },
+            CameraControls {
+                orbit_delta: [0, 0],
+                zoom: 1.3,
+            },
+        ] {
+            let batched = camera_rays_for_local_zarr(&root, frame_size, controls).unwrap();
+            assert_eq!(batched.len(), 17 * 9);
+            for y in 0..frame_size.height {
+                for x in 0..frame_size.width {
+                    let single =
+                        camera_ray_for_local_zarr(&root, frame_size, controls, [x, y]).unwrap();
+                    let index = (y as usize) * frame_size.width as usize + x as usize;
+                    assert_eq!(batched[index].origin, single.origin, "origin at {x},{y}");
+                    assert_eq!(
+                        batched[index].direction, single.direction,
+                        "direction at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The paired first-opacity attachment must carry real distances for a real dataset.
+    ///
+    /// This was empty — every distance `+infinity` while colour rendered — for every local
+    /// OME-Zarr, and only the procedural ball worked. The cause was in `raycaster.glsl`:
+    /// `update_state` takes `t` by reference and sets it to `T_DONE`, a NaN bit pattern, when a
+    /// sample saturates the ray, and it ran *before* `ray_distance = t` in the same `&&`
+    /// expression. Any transfer function that reaches full opacity saturates on the first
+    /// contributing sample, so the recorded distance was NaN and the write guarded it to
+    /// `+infinity`; the ball's partial-opacity samples never saturated first, which is why it
+    /// alone passed. The fix captures the sample distance before the call, as the
+    /// constant-chunk path already did.
+    ///
+    /// It hid because the two tests that could have caught it each missed from a different side:
+    /// `synthetic_attachment_readback_has_paired_ray_distance` asserts a finite distance but only
+    /// for the ball, and the server's fixture test used a real dataset but only checked the PFM
+    /// header. This test closes that gap from the palace-frame side.
+    #[test]
+    fn local_zarr_render_carries_a_real_first_opacity_surface() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+        if !root.is_dir() {
+            return;
+        }
+        let size = FrameSize::new(32, 24).unwrap();
+        let attachments =
+            render_local_zarr_with_camera_attachments(&root, size, CameraControls::default())
+                .unwrap();
+        let painted = attachments
+            .color()
+            .pixels()
+            .chunks_exact(4)
+            .filter(|pixel| pixel[3] > 0)
+            .count();
+        assert!(painted > 0, "the fixture must render some colour");
+        let depth = attachments
+            .ray_distance()
+            .expect("the transport contract carries a paired distance surface");
+        assert!(
+            depth.distances().iter().any(|distance| distance.is_finite()),
+            "{painted} pixels were painted but every first-opacity distance is +infinity"
+        );
+    }
+
+
+
 }

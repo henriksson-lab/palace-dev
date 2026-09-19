@@ -3164,6 +3164,7 @@ name = "palace-wgpu"
 version = "0.1.0"
 dependencies = [
  "palace-core",
+ "pollster",
  "wgpu",
 ]
 

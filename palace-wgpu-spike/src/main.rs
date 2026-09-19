@@ -787,8 +787,10 @@ fn buffer_entry<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEn
 mod tests {
     use super::*;
     use palace_core::gpu::{
-        PortableOperatorKind, PortableOperatorRequest, PortableRechunkLayout,
-        PortableResampleLayout, PortableTensorPage,
+        PortableDvrFrameInput, PortableDvrVolumeLevel, PortableOperatorKind,
+        PortableOperatorRecorder, PortableOperatorRequest, PortableOrthogonalSliceLayout,
+        PortableRayInterval, PortableRechunkLayout, PortableResampleLayout, PortableTensorPage,
+        PortableTransferFunction,
     };
     use palace_core::{
         array::TensorMetaData,
@@ -929,6 +931,155 @@ mod tests {
                 .unwrap(),
             [0, 20]
         );
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_dvr_dispatch_matches_the_portable_cpu_oracle() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let transfer =
+            PortableTransferFunction::new(0.0, 2.0, vec![[0, 0, 0, 0], [255, 64, 16, 128]])
+                .unwrap();
+        let ray = PortableRayInterval::new([0.0; 3], [0.0, 0.0, 1.0], 0.0, 10.0).unwrap();
+        let cpu_input = PortableDvrFrameInput::new(
+            2,
+            1,
+            vec![(ray, vec![(1, 2.0, 1.0)]), (ray, vec![(0, 1.0, 1.0)])],
+        )
+        .unwrap();
+        let expected = transfer.render_dvr_input(cpu_input.clone(), 1.0 / 256.0).unwrap();
+        let actual = WgpuOperatorRecorder::new(&device, &queue)
+            .record_dvr_frame(&transfer, cpu_input, 1.0 / 256.0)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// A fully opaque transfer entry makes the Beer-Lambert base exactly zero.  `pow` is
+    /// undefined there in SPIR-V/GLSL and returned NaN on this local driver, while the CPU
+    /// oracle's `powf` returns zero, so the earlier alpha-128 fixtures could not see it.
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_dvr_dispatch_matches_the_cpu_oracle_for_a_fully_opaque_entry() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let transfer =
+            PortableTransferFunction::new(0.0, 2.0, vec![[0, 0, 0, 0], [255, 64, 16, 255]])
+                .unwrap();
+        let ray = PortableRayInterval::new([0.0; 3], [0.0, 0.0, 1.0], 0.0, 10.0).unwrap();
+        let cpu_input = PortableDvrFrameInput::new(
+            2,
+            1,
+            vec![(ray, vec![(1, 2.0, 1.0)]), (ray, vec![(0, 1.0, 1.0)])],
+        )
+        .unwrap();
+        let expected = transfer.render_dvr_input(cpu_input.clone(), 1.0 / 256.0).unwrap();
+        assert_eq!(expected.rgba[3], 255);
+        let actual = WgpuOperatorRecorder::new(&device, &queue)
+            .record_dvr_frame(&transfer, cpu_input, 1.0 / 256.0)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_dvr_page_dispatch_matches_the_cpu_oracle_for_a_fully_opaque_entry() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let transfer =
+            PortableTransferFunction::new(0.0, 2.0, vec![[0, 0, 0, 0], [255, 64, 16, 255]])
+                .unwrap();
+        let volume = PortableDvrVolumeLevel::new(
+            [4, 1, 1],
+            [0.0, 0.0, 0.0],
+            [4.0, 1.0, 1.0],
+            vec![
+                PortableTensorPage::new(811, vec![0]).unwrap(),
+                PortableTensorPage::new(812, vec![0]).unwrap(),
+                PortableTensorPage::new(813, vec![0]).unwrap(),
+                PortableTensorPage::new(814, vec![1]).unwrap(),
+            ],
+        )
+        .unwrap();
+        let crossing_ray =
+            PortableRayInterval::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, 5.0).unwrap();
+        let input = volume
+            .raymarch_input(1, 1, vec![crossing_ray], 1.0)
+            .unwrap();
+        let expected = input.render_cpu(&transfer, 1.0 / 256.0).unwrap();
+        assert_eq!(expected.rgba[3], 255);
+        let actual = WgpuOperatorRecorder::new(&device, &queue)
+            .record_dvr_page_frame(&transfer, &input, 1.0 / 256.0)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.first_opacity_distance, [4.0]);
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_dvr_page_dispatch_matches_the_portable_cpu_oracle() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let transfer =
+            PortableTransferFunction::new(0.0, 2.0, vec![[0, 0, 0, 0], [255, 64, 16, 128]])
+                .unwrap();
+        let volume = PortableDvrVolumeLevel::new(
+            [4, 1, 1],
+            [0.0, 0.0, 0.0],
+            [4.0, 1.0, 1.0],
+            vec![
+                PortableTensorPage::new(801, vec![0]).unwrap(),
+                PortableTensorPage::new(802, vec![0]).unwrap(),
+                PortableTensorPage::new(803, vec![0]).unwrap(),
+                PortableTensorPage::new(804, vec![1]).unwrap(),
+            ],
+        )
+        .unwrap();
+        let crossing_ray =
+            PortableRayInterval::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, 5.0).unwrap();
+        let input = volume
+            .raymarch_input(1, 1, vec![crossing_ray], 1.0)
+            .unwrap();
+        let expected = input.render_cpu(&transfer, 1.0 / 256.0).unwrap();
+        let recorder: Box<dyn PortableOperatorRecorder> =
+            Box::new(WgpuRuntimeRecorder::new(device, queue));
+        let actual = recorder
+            .record_portable_dvr_page_frame(&transfer, &input, 1.0 / 256.0)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.first_opacity_distance, [4.0]);
     }
 
     #[test]
@@ -1201,6 +1352,75 @@ mod tests {
         );
     }
 
+    /// The affine kernel against the core oracle *and* a hand-written expectation: a 3x5 page
+    /// shifted by `(+1, -2)` under `Pad0`, produced as the second output chunk (rows 2..3) in
+    /// memory two rows high. Row 2 maps to input row 3, outside, so it is zero and the padding
+    /// row is zero; the same layout under `Repeat` instead clamps to the last input row and
+    /// its two out-of-range columns to column 0.
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_recorder_resamples_under_an_explicit_affine_transform() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let recorder = WgpuOperatorRecorder::new(&device, &queue);
+        let input: Vec<u32> = (0..15).collect();
+        let mut shift = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, -2.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (border, expected_first_row) in [
+            (palace_core::gpu::PortableResampleBorder::Pad0, [0, 0, 0, 0, 0]),
+            (palace_core::gpu::PortableResampleBorder::Repeat, [10, 10, 10, 11, 12]),
+        ] {
+            let layout = palace_core::gpu::PortableAffineResampleLayout::with_output_chunk(
+                vec![3, 5],
+                vec![3, 5],
+                shift,
+                border,
+                vec![2, 0],
+                vec![1, 5],
+                vec![2, 5],
+            )
+            .unwrap();
+            let request =
+                PortableOperatorRequest::resample_affine_nd(951, 952, &layout).unwrap();
+            let recorded = recorder.record(request, &input).unwrap();
+            assert_eq!(recorded, layout.resample_words(&input).unwrap());
+            let mut expected = expected_first_row.to_vec();
+            expected.extend([0; 5]);
+            assert_eq!(recorded, expected, "{border:?}");
+        }
+        // The whole page under a centre-based half-scale on the fast axis: exact halves must
+        // round up on the GPU exactly as in the oracle.
+        shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let layout = palace_core::gpu::PortableAffineResampleLayout::new(
+            vec![3, 5],
+            vec![3, 8],
+            shift,
+            palace_core::gpu::PortableResampleBorder::Repeat,
+        )
+        .unwrap();
+        let request = PortableOperatorRequest::resample_affine_nd(953, 954, &layout).unwrap();
+        let recorded = recorder.record(request, &input).unwrap();
+        assert_eq!(recorded, layout.resample_words(&input).unwrap());
+        assert_eq!(&recorded[..8], &[0, 1, 1, 2, 2, 3, 3, 4]);
+    }
+
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn bounded_wgpu_recorder_uses_resample_chunk_origin_and_padding() {
@@ -1226,6 +1446,99 @@ mod tests {
         );
     }
 
+    /// A rechunk whose whole input exceeds the portable page bound, replayed window by window
+    /// through the **existing** bounded kernel — no new shader — and assembled.
+    ///
+    /// This is the point of the streaming split: the kernel stays fixed-binding and page-bounded
+    /// while the source it can serve grows. The assembled frame is held to the stream's own CPU
+    /// reference, and the fixture is checked to genuinely exceed the single-window bound so it
+    /// cannot pass by accident.
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_recorder_replays_a_streaming_rechunk_window_by_window() {
+        // Each slice is 400 x 700 = 280 000 words, so three rows fit one page and four do not.
+        let input = vec![6_u32, 400, 700];
+        let begin = vec![1_u32, 0, 0];
+        let logical = vec![4_u32, 400, 700];
+        let memory = vec![5_u32, 400, 700];
+        assert!(
+            PortableRechunkLayout::with_memory_dimensions(
+                input.clone(),
+                begin.clone(),
+                logical.clone(),
+                memory.clone()
+            )
+            .is_none(),
+            "this fixture must exceed the single-window bound"
+        );
+        let stream = palace_core::gpu::PortableRechunkStream::new(
+            input.clone(),
+            begin,
+            logical,
+            memory,
+        )
+        .unwrap();
+        assert!(stream.windows().len() > 1, "the fixture must actually split");
+
+        let source = (0..(6 * 400 * 700) as u32)
+            .map(|word| word.wrapping_mul(2_654_435_761))
+            .collect::<Vec<_>>();
+        // Reference built from the layout's definition, *not* from the stream. Using
+        // `stream.rechunk_words` here would move with any error in the stream's own offsets and
+        // the comparison would prove nothing about the decomposition — a mutation dropping
+        // `output_begin` from the input offset passes against that oracle and fails against this
+        // one.
+        let expected = (0..5 * 400 * 700)
+            .map(|index| {
+                let fast = index % 700;
+                let middle = (index / 700) % 400;
+                let slow = index / (700 * 400);
+                if slow >= 4 {
+                    0
+                } else {
+                    source[((1 + slow) * 400 + middle) * 700 + fast]
+                }
+            })
+            .collect::<Vec<u32>>();
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let recorder = WgpuOperatorRecorder::new(&device, &queue);
+
+        // Split-axis padding is the caller's to zero-fill, exactly as the contract states.
+        let mut assembled = vec![0_u32; stream.output_words()];
+        for (index, window) in stream.windows().iter().enumerate() {
+            let layout = window.layout();
+            let request = PortableOperatorRequest::rechunk_nd(
+                3_000 + index as u64,
+                4_000 + index as u64,
+                layout,
+            )
+            .unwrap();
+            let slice =
+                &source[window.input_offset()..window.input_offset() + layout.input_words()];
+            let produced = recorder.record(request, slice).unwrap();
+            assert_eq!(produced.len(), layout.output_words());
+            assembled[window.output_offset()..window.output_offset() + produced.len()]
+                .copy_from_slice(&produced);
+        }
+        assert_eq!(assembled.len(), expected.len());
+        assert_eq!(assembled, expected);
+        // The padding row really is untouched zero, not merely equal by luck.
+        assert!(
+            assembled[4 * 400 * 700..].iter().all(|word| *word == 0),
+            "split-axis padding must stay zero"
+        );
+    }
+
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn bounded_wgpu_recorder_extracts_a_shared_nd_rechunk_layout() {
@@ -1247,6 +1560,68 @@ mod tests {
                 .unwrap(),
             [5, 6]
         );
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_recorder_extracts_the_shared_orthogonal_slice_layout() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let recorder = WgpuOperatorRecorder::new(&device, &queue);
+        let source = (0..24).collect::<Vec<_>>();
+        for (axis, slice, memory, expected) in [
+            (
+                0,
+                1,
+                [3, 5],
+                vec![12, 13, 14, 15, 0, 16, 17, 18, 19, 0, 20, 21, 22, 23, 0],
+            ),
+            (1, 2, [2, 4], vec![8, 9, 10, 11, 20, 21, 22, 23]),
+            (2, 3, [2, 3], vec![3, 7, 11, 15, 19, 23]),
+        ] {
+            let layout =
+                PortableOrthogonalSliceLayout::new([2, 3, 4], axis, slice, memory).unwrap();
+            let request = PortableOperatorRequest::slice_orthogonal(
+                951 + axis as u64 * 2,
+                952 + axis as u64 * 2,
+                &layout,
+            )
+            .unwrap();
+            assert_eq!(recorder.record(request, &source).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn bounded_wgpu_slice_matches_cpu_across_four_scalar_pages() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let layout = PortableOrthogonalSliceLayout::new([2, 2, 1], 2, 0, [2, 2]).unwrap();
+        let pages = (0..4)
+            .map(|word| PortableTensorPage::new(word as u64 + 1, vec![word]).unwrap())
+            .collect::<Vec<_>>();
+        let cpu = layout.slice_page_words(&pages).unwrap();
+        let gpu = WgpuOperatorRecorder::new(&device, &queue)
+            .record_orthogonal_slice_pages(&layout, &pages)
+            .unwrap();
+
+        assert_eq!(gpu, cpu);
     }
 
     #[test]

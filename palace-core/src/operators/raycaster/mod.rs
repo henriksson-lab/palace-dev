@@ -223,6 +223,9 @@ pub fn entry_exit_points(
     #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
     struct PushConstantsFirstEEP {
         norm_to_projection: Matrix<D4, f32>,
+        norm_to_world: Matrix<D4, f32>,
+        eye_world: Vector<D3, f32>,
+        eye_valid: u32,
         out_mem_dim: Vector<D2, u32>,
     }
 
@@ -230,6 +233,9 @@ pub fn entry_exit_points(
     #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
     struct PushConstantsInVolumeFix {
         projection_to_norm: Matrix<D4, f32>,
+        norm_to_world: Matrix<D4, f32>,
+        eye_world: Vector<D3, f32>,
+        eye_valid: u32,
         out_mem_dim: Vector<D2, u32>,
     }
 
@@ -255,6 +261,26 @@ pub fn entry_exit_points(
                 .to_homogeneous();
                 let norm_to_projection = **transform * &norm_to_world;
                 let projection_to_norm = norm_to_projection.invert().unwrap();
+
+                // The camera position, in the same world frame the projection was built in. A
+                // perspective projection maps its own centre to clip `w == 0`, so the centre is
+                // the preimage of the homogeneous clip point `(x, y, z, w) = (0, 0, 1, 0)`
+                // (Palace stores homogeneous vectors as `[w, z, y, x]`). The entry/exit pass
+                // writes each entry point's distance from this position so that the
+                // raycaster's first-opacity attachment is measured from the camera rather than
+                // from the volume's surface. An orthographic projection has no centre — `w`
+                // stays zero — and then the attachment stays entry-relative.
+                let eye_norm = projection_to_norm * &Vector::<D4, f32>::from([0.0, 1.0, 0.0, 0.0]);
+                let (eye_world, eye_valid) = if eye_norm[0].abs() > 1e-12 {
+                    let eye_norm = Vector::<D3, f32>::from([
+                        eye_norm[1] / eye_norm[0],
+                        eye_norm[2] / eye_norm[0],
+                        eye_norm[3] / eye_norm[0],
+                    ]);
+                    (norm_to_world.transform(&eye_norm), 1)
+                } else {
+                    (Vector::<D3, f32>::fill(0.0), 0)
+                };
 
                 let (render_pass, pipeline_eep) = device.request_state((), |device, ()| {
                     let subpass = vk::SubpassDescription::default()
@@ -453,6 +479,9 @@ pub fn entry_exit_points(
                 let push_constants = PushConstantsFirstEEP {
                     out_mem_dim: out_info.mem_dimensions.try_into_elem().unwrap(),
                     norm_to_projection,
+                    norm_to_world,
+                    eye_world,
+                    eye_valid,
                 };
                 let descriptor_config = DescriptorConfig::new([&gpu_brick_out]);
 
@@ -501,6 +530,9 @@ pub fn entry_exit_points(
 
                     let consts = PushConstantsInVolumeFix {
                         projection_to_norm,
+                        norm_to_world,
+                        eye_world,
+                        eye_valid,
                         out_mem_dim: out_info.mem_dimensions.try_into_elem().unwrap(),
                     };
 

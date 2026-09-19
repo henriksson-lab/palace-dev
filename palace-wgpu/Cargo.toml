@@ -9,3 +9,5 @@ description = "Bounded portable WGPU recorder for Palace operators"
 palace-core = { path = "../palace-core", default-features = false }
 wgpu = "30"
 
+[dev-dependencies]
+pollster = "1"

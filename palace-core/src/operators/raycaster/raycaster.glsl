@@ -57,6 +57,10 @@ declare_push_consts(consts);
 struct EEPoint {
     vec3 entry;
     vec3 exit;
+    // Physical distance from the camera position to `entry`, written by the entry/exit pass.
+    // The march below measures `t` from `entry`, so a first-opacity distance reported from the
+    // camera is `entry_distance + t`.
+    float entry_distance;
 };
 
 vec3 norm_to_voxel(vec3 pos, LOD l) {
@@ -89,6 +93,7 @@ bool sample_ee(uvec2 pos, out EEPoint eep, LOD l) {
 
     eep.entry = norm_to_world(entry.xyz, l);
     eep.exit = norm_to_world(exit.xyz, l);
+    eep.entry_distance = entry.a;
 
     return entry.a > 0.0 && exit.a > 0.0;
 }
@@ -292,9 +297,12 @@ void main()
 
                             u8vec4 sample_col = classify(sampled_chunk_value);
                             float norm_step = final_step / diag;
-                            if(ray_distance == uintBitsToFloat(0x7F800000u)
-                                && update_state(t, state_color, sample_col, norm_step)) {
-                                ray_distance = sample_t;
+                            // Composite unconditionally: guarding the call behind the
+                            // first-opacity test short-circuited it away after the first
+                            // contribution, so every ray composited exactly one sample.
+                            bool contributed = update_state(t, state_color, sample_col, norm_step);
+                            if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
+                                ray_distance = eep.entry_distance + sample_t;
                             }
 
                             continue;
@@ -334,9 +342,15 @@ void main()
                         #endif
 
                         float norm_step = step / diag;
-                        if(ray_distance == uintBitsToFloat(0x7F800000u)
-                            && update_state(t, state_color, sample_col, norm_step)) {
-                            ray_distance = t;
+                        // `update_state` takes `t` by reference and sets it to `T_DONE` — a NaN
+                        // bit pattern — when this sample saturates the ray, so the sample's own
+                        // distance must be captured first, as the constant-chunk path above does.
+                        // It is also called unconditionally: guarding it behind the first-opacity
+                        // test short-circuited compositing after the first contribution.
+                        float sample_t = t;
+                        bool contributed = update_state(t, state_color, sample_col, norm_step);
+                        if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
+                            ray_distance = eep.entry_distance + sample_t;
                         }
                     } else if(sample_state.result == SAMPLE_RES_NOT_PRESENT) {
                         uint64_t query_value = pack_tensor_query_value(sample_state.chunk_pos_linear, level_num);

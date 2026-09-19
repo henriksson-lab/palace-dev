@@ -184,6 +184,201 @@ pub fn portable_resample_cpu<
     ))
 }
 
+/// A Palace `element_out_to_in` matrix as the portable affine layout's row-major `[g, 1]` form.
+///
+/// Palace stores homogeneous vectors as `[w, c0, c1, ..]` and its matrices act on that order, so
+/// the translation lives in column 0 and the affine row is row 0. Returns `None` for a matrix
+/// that is not affine (row 0 not `[1, 0, ..]`), which the portable contract refuses.
+pub fn portable_affine_from_palace_matrix<D: LargerDim>(
+    element_out_to_in: &Matrix<D::Larger, f32>,
+) -> Option<[[f32; 4]; 4]> {
+    let rank = element_out_to_in.dim().n().checked_sub(1)?;
+    if rank == 0 || rank > 3 {
+        return None;
+    }
+    if element_out_to_in.at(0, 0) != 1.0
+        || (1..=rank).any(|column| element_out_to_in.at(0, column) != 0.0)
+    {
+        return None;
+    }
+    let mut out_to_in = [[0.0_f32; 4]; 4];
+    for row in 0..4 {
+        out_to_in[row][row] = 1.0;
+    }
+    for row in 0..rank {
+        for column in 0..rank {
+            out_to_in[row][column] = element_out_to_in.at(row + 1, column + 1);
+        }
+        out_to_in[row][3] = element_out_to_in.at(row + 1, 0);
+    }
+    Some(out_to_in)
+}
+
+/// Resample one complete scalar tensor page under an explicit affine transform, centre rounding
+/// and border policy — the portable, page-bounded counterpart of [`resample_transform`].
+///
+/// It is a separate entry point on purpose. [`resample_transform`] keeps its multi-chunk page
+/// tables and its backend's own `round`; this path takes the same matrix and border, states its
+/// rounding as `floor(p + 0.5)`, and is held to the Vulkan operator by test rather than by
+/// redirecting it. Like [`portable_resample_cpu`], the whole source must fit one page and may be
+/// assembled from several CPU chunks; output chunks are produced individually with edge padding.
+pub fn portable_resample_affine_cpu<
+    D: LargerDim,
+    T: crate::gpu::PortablePageScalar + crate::storage::Element,
+>(
+    input: TensorOperator<D, StaticElementType<T>>,
+    output_size: TensorMetaData<D>,
+    element_out_to_in: Matrix<D::Larger, f32>,
+    border_handling: BorderHandling,
+) -> Result<TensorOperator<D, StaticElementType<T>>, crate::Error> {
+    let out_to_in = portable_affine_from_palace_matrix::<D>(&element_out_to_in)
+        .ok_or_else(|| std::io::Error::other("portable affine resample requires an affine matrix"))?;
+    let border = match border_handling {
+        BorderHandling::Repeat => crate::gpu::PortableResampleBorder::Repeat,
+        BorderHandling::Pad0 => crate::gpu::PortableResampleBorder::Pad0,
+    };
+    let input_dimensions = input
+        .metadata
+        .dimensions
+        .iter()
+        .map(|extent| extent.raw)
+        .collect::<Vec<_>>();
+    let output_dimensions = output_size
+        .dimensions
+        .iter()
+        .map(|extent| extent.raw)
+        .collect::<Vec<_>>();
+    let layout = crate::gpu::PortableAffineResampleLayout::new(
+        input_dimensions.clone(),
+        output_dimensions.clone(),
+        out_to_in,
+        border,
+    )
+    .ok_or_else(|| std::io::Error::other("portable affine resample dimensions exceed one page"))?;
+
+    Ok(TensorOperator::with_state(
+        op_descriptor!(),
+        Default::default(),
+        output_size.clone(),
+        (input, DataParam(layout), DataParam(output_size.clone())),
+        |ctx, positions, _loc, (input, layout, output_size)| {
+            async move {
+                let input_dimensions = layout.input_dimensions().to_vec();
+                let output_dimensions = layout.output_dimensions().to_vec();
+                let out_to_in = layout.out_to_in();
+                let border = layout.border();
+                let mut complete_input = vec![None; layout.input_words()];
+                for index in input.metadata.chunk_indices() {
+                    let chunk = ctx.submit(input.chunks.request(index)).await;
+                    let info = input.metadata.chunk_info(index);
+                    crate::operators::rechunk::copy_logical_chunk_into_complete_page(
+                        &mut complete_input,
+                        &chunk,
+                        &input_dimensions,
+                        &info
+                            .begin()
+                            .iter()
+                            .map(|coordinate| coordinate.raw)
+                            .collect::<Vec<_>>(),
+                        &info
+                            .logical_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect::<Vec<_>>(),
+                        &info
+                            .mem_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect::<Vec<_>>(),
+                    )
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "portable affine resample source chunk does not match metadata",
+                        )
+                    })?;
+                }
+                let input_page = complete_input
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        std::io::Error::other(
+                            "portable affine resample source chunks did not cover the input",
+                        )
+                    })?;
+                for pos in positions {
+                    let output_info = output_size.chunk_info(pos);
+                    let chunk_layout = crate::gpu::PortableAffineResampleLayout::with_output_chunk(
+                        input_dimensions.clone(),
+                        output_dimensions.clone(),
+                        out_to_in,
+                        border,
+                        output_info
+                            .begin()
+                            .iter()
+                            .map(|coordinate| coordinate.raw)
+                            .collect(),
+                        output_info
+                            .logical_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                        output_info
+                            .mem_dimensions
+                            .iter()
+                            .map(|extent| extent.raw)
+                            .collect(),
+                    )
+                    .expect("validated portable output chunk");
+                    let source_page = crate::gpu::PortableTensorPage::from_scalars(1, &input_page)
+                        .ok_or_else(|| {
+                            std::io::Error::other("portable scalar page conversion failed")
+                        })?;
+                    let output_page = if let Some(recorder) = ctx.portable_operator_recorder() {
+                        let request = crate::gpu::PortableOperatorRequest::resample_affine_nd(
+                            1,
+                            2,
+                            &chunk_layout,
+                        )
+                        .expect("validated portable layout has non-aliasing owners");
+                        recorder
+                            .record_portable_page(request, source_page)
+                            .map_err(std::io::Error::other)?
+                    } else {
+                        source_page
+                            .resample_affine_with(2, &chunk_layout)
+                            .ok_or_else(|| {
+                                std::io::Error::other(
+                                    "portable scalar CPU page affine resample failed",
+                                )
+                            })?
+                    };
+                    let values = output_page.to_scalars().ok_or_else(|| {
+                        std::io::Error::other("portable scalar page readback overflowed")
+                    })?;
+
+                    let mut output_slot = ctx
+                        .submit(
+                            ctx.alloc_slot_num_elements(pos, values.len())
+                                .unwrap_value(),
+                        )
+                        .await;
+                    let mut output_values = &mut *output_slot;
+                    ctx.submit(ctx.spawn_compute(move || {
+                        crate::data::write_slice_uninit(&mut output_values, &values);
+                    }))
+                    .await;
+
+                    // The portable page layout and the allocated output have the same validated
+                    // element count, and `write_slice_uninit` initializes every element.
+                    unsafe { output_slot.initialized(*ctx) };
+                }
+                Ok(())
+            }
+            .into()
+        },
+    ))
+}
+
 /// Compatibility spelling for the first consumer of [`portable_resample_cpu`].
 pub fn portable_resample_u16_cpu<D: DynDimension>(
     input: TensorOperator<D, StaticElementType<u16>>,
@@ -226,6 +421,95 @@ mod portable_tests {
         data::{GlobalCoordinate, LocalCoordinate},
         operators::rechunk::portable_rechunk_cpu,
     };
+
+    /// The portable affine oracle against Palace's own Vulkan `resample_transform`, on the same
+    /// matrix and border. The centre-based rescale of 3x5 into 2x3 lands on `0.25, 1.75` and
+    /// `0.33, 2.0, 3.67` — nothing on a tie, where GLSL's `round` is unspecified — and a
+    /// translation under `Pad0` pushes two rows and one column outside.
+    #[test]
+    fn portable_affine_resample_oracle_matches_vulkan_resample_transform() {
+        let input_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
+        let values: Vec<u32> = (0..15).collect();
+        let input = TensorOperator::from_vec(Vector::<D2, GlobalCoordinate>::from([3, 5]), values.clone())
+            .unwrap();
+
+        let output_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 3]));
+        let rescale = resample_rescale_mat(input_size.clone(), output_size.clone());
+        let oracle = crate::gpu::PortableAffineResampleLayout::new(
+            vec![3, 5],
+            vec![2, 3],
+            portable_affine_from_palace_matrix::<D2>(&rescale).unwrap(),
+            crate::gpu::PortableResampleBorder::Repeat,
+        )
+        .unwrap()
+        .resample_words(&values)
+        .unwrap();
+        assert_eq!(oracle, [0, 2, 4, 10, 12, 14]);
+        let vulkan = resample_transform(
+            input.clone(),
+            output_size,
+            rescale,
+            BorderHandling::Repeat,
+        );
+        crate::test_util::compare_tensor_fn(vulkan, |actual| {
+            for (value, expected) in actual.iter_mut().zip(&oracle) {
+                *value = *expected;
+            }
+        });
+
+        let shift = Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
+        let oracle = crate::gpu::PortableAffineResampleLayout::new(
+            vec![3, 5],
+            vec![3, 5],
+            portable_affine_from_palace_matrix::<D2>(&shift).unwrap(),
+            crate::gpu::PortableResampleBorder::Pad0,
+        )
+        .unwrap()
+        .resample_words(&values)
+        .unwrap();
+        assert_eq!(
+            oracle,
+            [0, 0, 5, 6, 7, 0, 0, 10, 11, 12, 0, 0, 0, 0, 0]
+        );
+        let vulkan = resample_transform(input, input_size, shift, BorderHandling::Pad0);
+        crate::test_util::compare_tensor_fn(vulkan, |actual| {
+            for (value, expected) in actual.iter_mut().zip(&oracle) {
+                *value = *expected;
+            }
+        });
+    }
+
+    /// The bridge operator produces the oracle's words through the ordinary chunked scheduler
+    /// path, with the layout rebuilt per output chunk and edge padding on the last one.
+    #[test]
+    fn portable_affine_resample_operator_writes_chunked_output_like_the_oracle() {
+        let input = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([3, 5]),
+            (0..15).map(|value| value as u16).collect(),
+        )
+        .unwrap();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([2, 3]);
+        let shift = Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
+        let output = portable_resample_affine_cpu(
+            input,
+            output_size,
+            shift,
+            BorderHandling::Pad0,
+        )
+        .unwrap();
+        crate::test_util::compare_tensor_fn(output, |actual| {
+            let expected: [u16; 15] = [0, 0, 5, 6, 7, 0, 0, 10, 11, 12, 0, 0, 0, 0, 0];
+            for (value, expected) in actual.iter_mut().zip(expected) {
+                *value = expected;
+            }
+        });
+        assert!(portable_affine_from_palace_matrix::<D2>(&Matrix::<D3, f32>::from_fn(
+            |row, column| if row == 0 && column == 1 { 0.5 } else { f32::from(u8::from(row == column)) }
+        ))
+        .is_none());
+    }
 
     #[test]
     fn portable_cpu_page_resample_uses_the_shared_nd_layout() {

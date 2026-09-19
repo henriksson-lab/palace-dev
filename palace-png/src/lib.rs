@@ -176,6 +176,19 @@ impl FrameAttachments {
     pub fn into_parts(self) -> (RgbaFrame, Option<RayDistanceFrame>) {
         (self.color, self.ray_distance)
     }
+
+    /// Convert a renderer-owned colour/depth pair into Palace core's backend-neutral portable
+    /// frame value. Colour-only image operators deliberately return `None`: no depth may be
+    /// inferred from PNG pixels or supplied by a transport client.
+    pub fn portable_frame_attachments(&self) -> Option<palace_core::gpu::PortableFrameAttachments> {
+        let depth = self.ray_distance()?;
+        palace_core::gpu::PortableFrameAttachments::new(
+            self.color.width,
+            self.color.height,
+            self.color.pixels.clone(),
+            depth.distances.clone(),
+        )
+    }
 }
 
 /// File-format representations of one completed frame request.
@@ -346,9 +359,34 @@ pub fn encode_rgba(frame: &RgbaFrame) -> Vec<u8> {
 /// as PFM so its physical `f32` values and `+∞` no-hit sentinel cannot be conflated with display
 /// alpha. A colour-only Palace raycaster produces `None` here rather than a fabricated sidecar.
 pub fn encode_attachments(attachments: &FrameAttachments) -> EncodedFrameAttachments {
+    // Retain colour-only image-operator behaviour, but make the paired path use the same
+    // backend-neutral value consumed by the native portable renderer.
+    attachments
+        .portable_frame_attachments()
+        .as_ref()
+        .map(encode_portable_frame_attachments)
+        .unwrap_or_else(|| EncodedFrameAttachments {
+            color_png: encode_rgba(attachments.color()),
+            ray_distance_pfm: None,
+        })
+}
+
+/// Encodes a backend-neutral completed frame for the PNG+PFM transport boundary.
+///
+/// This deliberately accepts only the paired core frame contract: callers cannot encode a
+/// browser- or transport-supplied depth surface beside unrelated colour. Vulkan readback and
+/// native WGPU output therefore take the same encoding path once their renderer-owned surfaces
+/// have been validated.
+pub fn encode_portable_frame_attachments(
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+) -> EncodedFrameAttachments {
     EncodedFrameAttachments {
-        color_png: encode_rgba(attachments.color()),
-        ray_distance_pfm: attachments.ray_distance().map(encode_ray_distance_pfm),
+        color_png: encode_rgba_png(attachments.width, attachments.height, &attachments.rgba),
+        ray_distance_pfm: Some(encode_ray_distance_pfm_values(
+            attachments.width,
+            attachments.height,
+            &attachments.first_opacity_distance,
+        )),
     }
 }
 
@@ -358,9 +396,13 @@ pub fn encode_attachments(attachments: &FrameAttachments) -> EncodedFrameAttachm
 /// no-hit value, without quantizing it into the display PNG. Rows are written bottom-to-top as
 /// required by the PFM convention. The sidecar is transport data, not a display image.
 pub fn encode_ray_distance_pfm(frame: &RayDistanceFrame) -> Vec<u8> {
-    let mut encoded = format!("Pf\n{} {}\n-1.0\n", frame.width, frame.height).into_bytes();
-    let row_width = frame.width as usize;
-    for row in frame.distances.chunks_exact(row_width).rev() {
+    encode_ray_distance_pfm_values(frame.width, frame.height, &frame.distances)
+}
+
+fn encode_ray_distance_pfm_values(width: u32, height: u32, distances: &[f32]) -> Vec<u8> {
+    debug_assert_eq!(distances.len(), width as usize * height as usize);
+    let mut encoded = format!("Pf\n{width} {height}\n-1.0\n").into_bytes();
+    for row in distances.chunks_exact(width as usize).rev() {
         for distance in row {
             encoded.extend_from_slice(&distance.to_le_bytes());
         }
@@ -489,8 +531,8 @@ pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_attachments, encode_ray_distance_pfm, encode_rgba_png, FrameAttachments,
-        RayDistanceFrame, RgbaFrame,
+        encode_attachments, encode_portable_frame_attachments, encode_ray_distance_pfm,
+        encode_rgba_png, FrameAttachments, RayDistanceFrame, RgbaFrame,
     };
     use std::{
         fs,
@@ -555,6 +597,35 @@ mod tests {
         assert!(RayDistanceFrame::new(1, 1, vec![-0.25]).is_err());
         assert!(RayDistanceFrame::new(2, 1, vec![0.25]).is_err());
         assert!(RayDistanceFrame::new(0, 1, vec![]).is_err());
+    }
+
+    #[test]
+    fn portable_frame_conversion_requires_renderer_owned_depth() {
+        let color = RgbaFrame::new(1, 1, vec![1, 2, 3, 255]).unwrap();
+        assert!(FrameAttachments::new(color.clone(), None)
+            .unwrap()
+            .portable_frame_attachments()
+            .is_none());
+        let depth = RayDistanceFrame::new(1, 1, vec![0.5]).unwrap();
+        let portable = FrameAttachments::new(color, Some(depth))
+            .unwrap()
+            .portable_frame_attachments()
+            .unwrap();
+        assert_eq!(portable.rgba, [1, 2, 3, 255]);
+        assert_eq!(portable.first_opacity_distance, [0.5]);
+    }
+
+    #[test]
+    fn portable_frame_encoding_matches_the_palace_raycast_transport() {
+        let color = RgbaFrame::new(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
+        let depth = RayDistanceFrame::new(2, 1, vec![0.5, f32::INFINITY]).unwrap();
+        let attachments = FrameAttachments::new(color, Some(depth)).unwrap();
+        let portable = attachments.portable_frame_attachments().unwrap();
+
+        assert_eq!(
+            encode_portable_frame_attachments(&portable),
+            encode_attachments(&attachments)
+        );
     }
 
     #[test]
