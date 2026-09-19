@@ -270,7 +270,7 @@ pub fn entry_exit_points(
                 // raycaster's first-opacity attachment is measured from the camera rather than
                 // from the volume's surface. An orthographic projection has no centre — `w`
                 // stays zero — and then the attachment stays entry-relative.
-                let eye_norm = projection_to_norm * &Vector::<D4, f32>::from([0.0, 1.0, 0.0, 0.0]);
+                let eye_norm = projection_to_norm * &Vector::<D4, f32>::from([0.0_f32, 1.0, 0.0, 0.0]);
                 let (eye_world, eye_valid) = if eye_norm[0].abs() > 1e-12 {
                     let eye_norm = Vector::<D3, f32>::from([
                         eye_norm[1] / eye_norm[0],

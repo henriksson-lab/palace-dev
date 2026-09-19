@@ -1158,6 +1158,74 @@ mod tests {
             .unwrap();
     }
 
+    /// The affine selection under an installed recorder: `select_resample_transform` takes the
+    /// portable path for this admitted page and the operator records its chunks through the
+    /// WGPU affine kernel, yielding the oracle's words through the ordinary scheduler.
+    #[test]
+    #[ignore = "requires local Vulkan and WGPU adapters"]
+    fn runtime_selects_wgpu_for_the_bounded_affine_resample() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let input: TensorOperator<D2, palace_core::dtypes::DType> = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([3, 5]),
+            (0..15).map(|value| value as u16).collect(),
+        )
+        .unwrap()
+        .into();
+        let mut output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
+        output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([2, 3]);
+        let shift = palace_core::data::Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
+        let output = palace_core::operators::resample::select_resample_transform(
+            input,
+            output_size,
+            shift,
+            palace_core::operators::conv::BorderHandling::Pad0,
+        )
+        .unwrap();
+        let output: TensorOperator<D2, palace_core::dtypes::StaticElementType<u16>> =
+            output.try_into().unwrap();
+        let mut runtime = palace_core::runtime::RunTime::build()
+            .portable_operator_recorder(Box::new(WgpuRuntimeRecorder::new(device, queue)))
+            .finish(16 * 1024 * 1024, 16 * 1024 * 1024)
+            .unwrap();
+        runtime
+            .resolve(None, false, |ctx, _| {
+                let output = &output;
+                async move {
+                    let mut values = Vec::new();
+                    for index in 0..output.metadata.num_chunks() {
+                        let pos = output.metadata.chunk_index(
+                            &Vector::<D2, ChunkCoordinate>::from([(index / 2) as u32, (index % 2) as u32]),
+                        );
+                        let info = output.metadata.chunk_info(pos);
+                        let chunk = ctx.submit(output.chunks.request(pos)).await;
+                        // Logical rows only; memory padding is checked by the kernel tests.
+                        let width = info.mem_dimensions[1].raw as usize;
+                        for row in 0..info.logical_dimensions[0].raw as usize {
+                            values.extend_from_slice(
+                                &chunk[row * width..row * width + info.logical_dimensions[1].raw as usize],
+                            );
+                        }
+                    }
+                    // Chunks in row-major chunk order: rows 0-1 cols 0-2, rows 0-1 cols 3-4,
+                    // row 2 cols 0-2, row 2 cols 3-4 of the shifted, zero-padded page.
+                    assert_eq!(values, [0, 0, 5, 0, 0, 10, 6, 7, 11, 12, 0, 0, 0, 0, 0]);
+                    Ok(())
+                }
+                .into()
+            })
+            .unwrap();
+    }
+
     #[test]
     #[ignore = "requires local Vulkan and WGPU adapters"]
     fn runtime_selects_wgpu_for_the_bounded_u16_tensor_resample() {

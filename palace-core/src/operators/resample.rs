@@ -379,6 +379,93 @@ pub fn portable_resample_affine_cpu<
     ))
 }
 
+/// Dynamically typed entry point for the transform-compatible portable resample, the
+/// counterpart of [`portable_resample_dynamic`].
+pub fn portable_resample_affine_dynamic<D: LargerDim>(
+    input: TensorOperator<D, DType>,
+    output_size: TensorMetaData<D>,
+    element_out_to_in: Matrix<D::Larger, f32>,
+    border_handling: BorderHandling,
+) -> Result<TensorOperator<D, DType>, crate::Error> {
+    match input.dtype().scalar {
+        crate::dtypes::ScalarType::U16 if input.dtype().is_scalar() => {
+            let typed: TensorOperator<D, StaticElementType<u16>> = input.try_into()?;
+            Ok(
+                portable_resample_affine_cpu(typed, output_size, element_out_to_in, border_handling)?
+                    .into(),
+            )
+        }
+        crate::dtypes::ScalarType::U32 if input.dtype().is_scalar() => {
+            let typed: TensorOperator<D, StaticElementType<u32>> = input.try_into()?;
+            Ok(
+                portable_resample_affine_cpu(typed, output_size, element_out_to_in, border_handling)?
+                    .into(),
+            )
+        }
+        _ => Err(std::io::Error::other(
+            "portable affine resample requires a scalar u16 or u32 tensor",
+        )
+        .into()),
+    }
+}
+
+/// Whether [`select_resample_transform`] would take the portable path: a lossless scalar
+/// (`u16`/`u32`) tensor whose complete input and output each fit one portable page, under a
+/// matrix and rank the portable layout admits. Exposed so the decision can be inspected and
+/// tested apart from the operators it chooses between.
+pub fn portable_resample_transform_admits<D: LargerDim>(
+    input: &TensorOperator<D, DType>,
+    output_size: &TensorMetaData<D>,
+    element_out_to_in: &Matrix<D::Larger, f32>,
+    border_handling: BorderHandling,
+) -> bool {
+    let lossless = input.dtype().is_scalar()
+        && matches!(
+            input.dtype().scalar,
+            crate::dtypes::ScalarType::U16 | crate::dtypes::ScalarType::U32
+        );
+    let Some(out_to_in) = portable_affine_from_palace_matrix::<D>(element_out_to_in) else {
+        return false;
+    };
+    let border = match border_handling {
+        BorderHandling::Repeat => crate::gpu::PortableResampleBorder::Repeat,
+        BorderHandling::Pad0 => crate::gpu::PortableResampleBorder::Pad0,
+    };
+    lossless
+        && crate::gpu::PortableAffineResampleLayout::new(
+            input.metadata.dimensions.iter().map(|e| e.raw).collect(),
+            output_size.dimensions.iter().map(|e| e.raw).collect(),
+            out_to_in,
+            border,
+        )
+        .is_some()
+}
+
+/// The scheduler decision for a transform-compatible resample, in the same shape as the rechunk
+/// and floor-nearest selections: the portable affine path for an admitted page
+/// ([`portable_resample_transform_admits`]), the general Vulkan [`resample_transform`] for
+/// everything else. The two agree by contract except on exact rounding ties (see
+/// [`crate::gpu::PortableAffineResampleLayout`]); nothing is redirected silently — this is the
+/// one place the choice is made, and callers that want a specific path call it directly.
+pub fn select_resample_transform<D: LargerDim>(
+    input: TensorOperator<D, DType>,
+    output_size: TensorMetaData<D>,
+    element_out_to_in: Matrix<D::Larger, f32>,
+    border_handling: BorderHandling,
+) -> Result<TensorOperator<D, DType>, crate::Error> {
+    if portable_resample_transform_admits(&input, &output_size, &element_out_to_in, border_handling)
+    {
+        portable_resample_affine_dynamic(input, output_size, element_out_to_in, border_handling)
+    } else {
+        Ok(resample_transform(
+            input,
+            output_size,
+            element_out_to_in,
+            border_handling,
+        ))
+    }
+}
+
 /// Compatibility spelling for the first consumer of [`portable_resample_cpu`].
 pub fn portable_resample_u16_cpu<D: DynDimension>(
     input: TensorOperator<D, StaticElementType<u16>>,
@@ -421,6 +508,74 @@ mod portable_tests {
         data::{GlobalCoordinate, LocalCoordinate},
         operators::rechunk::portable_rechunk_cpu,
     };
+
+    /// The selection is observable through operator identity: an admitted `u16` page resolves
+    /// to the portable affine operator, and its values are the oracle's; an `f32` tensor and a
+    /// `u16` tensor beyond one page keep the Vulkan operator, values equal to a direct
+    /// `resample_transform`.
+    #[test]
+    fn select_resample_transform_takes_the_portable_path_only_for_an_admitted_page() {
+        use crate::operator::OpaqueOperator;
+        let shift = Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
+        let output_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
+
+        let small: TensorOperator<D2, DType> = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([3, 5]),
+            (0..15).map(|value| value as u16).collect(),
+        )
+        .unwrap()
+        .into();
+        assert!(portable_resample_transform_admits(&small, &output_size, &shift, BorderHandling::Pad0));
+        let selected =
+            select_resample_transform(small.clone(), output_size.clone(), shift.clone(), BorderHandling::Pad0)
+                .unwrap();
+        let portable = portable_resample_affine_dynamic(
+            small.clone(),
+            output_size.clone(),
+            shift.clone(),
+            BorderHandling::Pad0,
+        )
+        .unwrap();
+        let vulkan = resample_transform(small.clone(), output_size.clone(), shift.clone(), BorderHandling::Pad0);
+        assert_eq!(selected.chunks.op_id(), portable.chunks.op_id());
+        assert_ne!(selected.chunks.op_id(), vulkan.chunks.op_id());
+        let typed: TensorOperator<D2, StaticElementType<u16>> = selected.try_into().unwrap();
+        crate::test_util::compare_tensor_fn(typed, |actual| {
+            let expected: [u16; 15] = [0, 0, 5, 6, 7, 0, 0, 10, 11, 12, 0, 0, 0, 0, 0];
+            for (value, expected) in actual.iter_mut().zip(expected) {
+                *value = expected;
+            }
+        });
+
+        // Not lossless: keeps Vulkan.
+        let floats: TensorOperator<D2, DType> = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([3, 5]),
+            (0..15).map(|value| value as f32).collect(),
+        )
+        .unwrap()
+        .into();
+        assert!(!portable_resample_transform_admits(&floats, &output_size, &shift, BorderHandling::Pad0));
+        let selected =
+            select_resample_transform(floats.clone(), output_size.clone(), shift.clone(), BorderHandling::Pad0)
+                .unwrap();
+        let vulkan = resample_transform(floats, output_size.clone(), shift.clone(), BorderHandling::Pad0);
+        assert_eq!(selected.chunks.op_id(), vulkan.chunks.op_id());
+        let typed: TensorOperator<D2, StaticElementType<f32>> = selected.try_into().unwrap();
+        crate::test_util::compare_tensor(typed, vulkan.try_into().unwrap());
+
+        // Beyond one page: keeps Vulkan. 1025 x 1024 words exceeds the 4 MiB page by one row.
+        let big_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([1025, 1024]));
+        let big: TensorOperator<D2, DType> =
+            TensorOperator::from_vec(Vector::<D2, GlobalCoordinate>::from([1025, 1024]), vec![7_u16; 1025 * 1024])
+                .unwrap()
+                .into();
+        assert!(!portable_resample_transform_admits(&big, &big_size, &shift, BorderHandling::Pad0));
+        let selected = select_resample_transform(big.clone(), big_size.clone(), shift.clone(), BorderHandling::Pad0).unwrap();
+        assert_eq!(
+            selected.chunks.op_id(),
+            resample_transform(big, big_size, shift, BorderHandling::Pad0).chunks.op_id()
+        );
+    }
 
     /// The portable affine oracle against Palace's own Vulkan `resample_transform`, on the same
     /// matrix and border. The centre-based rescale of 3x5 into 2x3 lands on `0.25, 1.75` and

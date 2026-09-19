@@ -1027,14 +1027,16 @@ impl TensorOperator {
         };
 
         self.clone().map_core(|vol: CTensorOperator<DDyn, DType>| {
-            Ok(palace_core::operators::resample::resample_transform(
+            // The same selection as `rechunk`: an admitted lossless page takes the portable
+            // affine path, everything else keeps the general Vulkan operator.
+            palace_core::operators::resample::select_resample_transform(
                 vol,
                 output_size.into(),
                 transform,
                 border_handling,
             )
-            .into_dyn()
-            .into())
+            .map(|output| output.into_dyn().into())
+            .map_err(crate::map_err)
         })
     }
 
