@@ -18,7 +18,6 @@ xxhash-rust = { version = "0.8.6", features = ["xxh3"] }
 num_cpus = "1.15.0"
 pin-project = "1.0"
 #gpu-allocator = { git = "https://github.com/Traverse-Research/gpu-allocator", rev = "642dc9135846b54512136af0508a2f4b54844fc1" }
-gpu-allocator = { git = "https://github.com/ftilde/gpu-allocator", rev = "562b463643385dcd851c117fd34bf61e30882090" }
 #gpu-allocator = { path = "../../gpu-allocator" }
 cstr = "0.2.11"
 crevice = { version="0.12.0", features = ["cgmath"] }
@@ -52,6 +51,9 @@ spmc = "0.3.0"
 getrandom = { version = "0.2", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Only the Vulkan modules (all `cfg(not(wasm32))`) allocate device memory; keeping this here
+# lets the portable `gpu` types build for the browser without dragging in the Vulkan loader.
+gpu-allocator = { git = "https://github.com/ftilde/gpu-allocator", rev = "562b463643385dcd851c117fd34bf61e30882090" }
 memmap = "0.7.0"
 ash = { version = "0.38.0" }
 shaderc = "0.9.1"

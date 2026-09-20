@@ -715,6 +715,11 @@ fn volume_metadata_for_geometry(dimensions_zyx: [u32; 3]) -> VolumeMetaData {
     }
 }
 
+/// One drag pixel of orbit, in radians: a 314-pixel drag is a half turn.
+pub const ORBIT_RADIANS_PER_PIXEL: f32 = 0.01;
+/// The tilt stops short of the poles so the turntable's `up` never lies along the view.
+pub const MAX_PITCH_RADIANS: f32 = 89.0 * std::f32::consts::PI / 180.0;
+
 fn camera_for_volume(
     metadata: VolumeMetaData,
     embedding: palace_core::array::VolumeEmbeddingData,
@@ -722,7 +727,29 @@ fn camera_for_volume(
 ) -> Result<CameraState, FrameError> {
     let controls = controls.validate()?;
     let mut camera = CameraState::for_volume(metadata, embedding, 30.0);
-    camera.trackball.pan_around(controls.orbit_delta.into());
+    // A turntable: `orbit_delta` is the total screen drag, `[dx, dy]` in pixels; `dx` spins the
+    // camera about the volume's vertical axis (image y) and `dy` tilts it above or below the
+    // equator, clamped short of the poles so `up` stays defined. Both are true rotations of the
+    // fitted eye about the centre, so any drag length composes as a rotation. (Palace's own
+    // `pan_around` nudges the look vector additively — fine for one mouse event, but applied
+    // once with a whole drag it saturates at 90° and turns about a drifting axis; and its 2-D
+    // vectors are `(y, x)`, which had swapped the axes outright. Found by the user on
+    // 2026-09-20; `horizontal_orbit_yaws_and_vertical_orbit_pitches` pins the semantics: the
+    // near face follows the pointer.)
+    let [dx, dy] = controls.orbit_delta;
+    let yaw = dx as f32 * ORBIT_RADIANS_PER_PIXEL;
+    let pitch = (dy as f32 * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH_RADIANS, MAX_PITCH_RADIANS);
+    let distance = camera.trackball.eye.length();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    // Palace stores (z, y, x); the fitted eye sits on +z with y up.
+    camera.trackball.eye = [
+        distance * cos_pitch * cos_yaw,
+        distance * sin_pitch,
+        -distance * cos_pitch * sin_yaw,
+    ]
+    .into();
+    camera.trackball.up = [0.0_f32, 1.0, 0.0].into();
     // `move_inout` uses a delta where zero preserves distance. Convert the safer
     // multiplicative control into that representation.
     camera.trackball.move_inout(10.0 * (1.0 - controls.zoom));

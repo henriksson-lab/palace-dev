@@ -111,72 +111,30 @@ impl<'a> WgpuOperatorRecorder<'a> {
         request_capacity: usize,
         request_probes: usize,
     ) -> Result<(PortableFrameAttachments, Vec<u32>, Vec<u32>), String> {
-        let scene = input
-            .to_gpu_input()
-            .ok_or_else(|| "portable scene DVR could not serialize admitted input".to_owned())?;
-        let pixels = usize::try_from(input.width)
-            .ok()
-            .and_then(|width| width.checked_mul(input.height as usize))
-            .ok_or_else(|| "portable scene DVR pixel count overflows".to_owned())?;
-        let output_words = pixels
-            .checked_mul(2)
-            .and_then(|words| words.checked_add(SCENE_TRACE_WORDS))
-            .ok_or_else(|| "portable scene DVR output word count overflows".to_owned())?;
+        let dispatch = scene_dvr_dispatch(input, residency, request_capacity, request_probes)?;
+        let pixels = dispatch.pixels;
+        let output_words = dispatch.output_words;
         let output_bytes = u64::try_from(
             output_words
                 .checked_mul(4)
                 .ok_or("portable scene DVR output byte count overflows")?,
         )
         .map_err(|_| "portable scene DVR output is too large".to_owned())?;
-        let mut pages = scene.pages;
-        pages.resize_with(4, Vec::new);
-        let pages = pages
+        let pages = dispatch
+            .pages
             .iter()
             .enumerate()
             .map(|(index, words)| {
                 self.word_storage_buffer(&format!("scene scalar page {index}"), words, false)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let layer_words = scene
-            .layers
-            .iter()
-            .flat_map(|record| *record)
-            .collect::<Vec<_>>();
-        let channel_words = scene
-            .channels
-            .iter()
-            .flat_map(|record| *record)
-            .collect::<Vec<_>>();
-        let layer_word_count = u32::try_from(layer_words.len())
-            .map_err(|_| "portable scene layer metadata is too large")?;
-        let metadata = layer_words
-            .into_iter()
-            .chain(channel_words)
-            .collect::<Vec<_>>();
-        let lut_word_offset =
-            u32::try_from(metadata.len()).map_err(|_| "portable scene metadata is too large")?;
-        let residency_words = residency
-            .map(PortablePageTable::words)
-            .unwrap_or_else(|| vec![u32::MAX]);
-        let page_capacity = residency.map_or(1, PortablePageTable::capacity);
-        let page_probes = residency.map_or(1, PortablePageTable::max_probes);
-        // Header: layer word count, absolute LUT base, absolute residency-map base, reserved.
-        const HEADER_WORDS: u32 = 4;
-        let lut_base = lut_word_offset + HEADER_WORDS;
-        let residency_base = lut_base
-            + u32::try_from(scene.transfer_lut.len())
-                .map_err(|_| "portable scene transfer LUT is too large")?;
-        let scene_data = [layer_word_count, lut_base, residency_base, 0]
-            .into_iter()
-            .chain(metadata)
-            .chain(scene.transfer_lut.iter().copied())
-            .chain(residency_words)
-            .collect::<Vec<_>>();
-        let scene_data =
-            self.word_storage_buffer("scene metadata and transfer LUT", &scene_data, false)?;
-        let rays = self.word_storage_buffer("scene rays", &scene.rays, false)?;
-        let request_capacity = request_capacity.max(1);
-        let request_probes = request_probes.max(1);
+        let scene_data = self.word_storage_buffer(
+            "scene metadata and transfer LUT",
+            &dispatch.scene_data,
+            false,
+        )?;
+        let rays = self.word_storage_buffer("scene rays", &dispatch.rays, false)?;
+        let request_capacity = dispatch.request_capacity;
         let request_buffer = self.word_storage_buffer(
             "scene chunk requests",
             &vec![u32::MAX; request_capacity],
@@ -188,27 +146,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-
-        // Keep this 16-byte aligned for uniform-buffer portability.
-        let params = [
-            input.width,
-            input.height,
-            u32::try_from(scene.layers.len()).map_err(|_| "portable scene has too many layers")?,
-            u32::try_from(scene.channels.len())
-                .map_err(|_| "portable scene has too many channels")?,
-            scene.page_lengths[0],
-            scene.page_lengths[1],
-            scene.page_lengths[2],
-            scene.page_lengths[3],
-            scene.step_size.to_bits(),
-            layer_word_count,
-            lut_word_offset,
-            u32::try_from(page_capacity).map_err(|_| "scene residency map is too large")?,
-            u32::try_from(page_probes).map_err(|_| "scene residency probe count is too large")?,
-            u32::try_from(request_capacity).map_err(|_| "scene request table is too large")?,
-            u32::try_from(request_probes).map_err(|_| "scene request probe count is too large")?,
-            scene.opacity_reference.to_bits(),
-        ];
+        let params = dispatch.params;
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene DVR parameters"),
             size: 64,
@@ -304,21 +242,8 @@ impl<'a> WgpuOperatorRecorder<'a> {
         encoder.copy_buffer_to_buffer(&request_buffer, 0, &request_readback, 0, request_bytes);
         self.queue.submit([encoder.finish()]);
         let values = self.read_words(&readback, output_words)?;
-        let trace = values[pixels * 2..].to_vec();
         let requests = self.read_words(&request_readback, request_capacity)?;
-        let rgba = values[..pixels]
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        let depth = values[pixels..pixels * 2]
-            .iter()
-            .copied()
-            .map(f32::from_bits)
-            .collect();
-        let rendered = PortableFrameAttachments::new(input.width, input.height, rgba, depth)
-            .ok_or_else(|| {
-                "portable scene DVR dispatch produced invalid paired attachments".to_owned()
-            })?;
+        let (rendered, trace) = scene_frame_from_output(input.width, input.height, &values)?;
         Ok((rendered, trace, requests))
     }
 
@@ -1935,215 +1860,10 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
 /// Words written by the scene shader's single-invocation trace.  The trace is produced by the
 /// production shader itself so a diagnostic can never describe a different kernel than the one
 /// that rendered the frame.
-pub const SCENE_TRACE_WORDS: usize = 28;
-
-/// Names each traced word so a divergence report reads as decoded state rather than raw indices.
-const SCENE_TRACE_LABELS: [&str; SCENE_TRACE_WORDS] = [
-    "steps",
-    "origin_x_bits",
-    "direction_z_bits",
-    "near_bits",
-    "far_bits",
-    "step_size_bits",
-    "layer_count",
-    "layer_word_count",
-    "lut_word_base",
-    "steps_executed",
-    "aabb_hits",
-    "first_hit_step",
-    "first_hit_record_base",
-    "first_hit_dim_x",
-    "first_hit_linear",
-    "first_hit_scalar",
-    "first_hit_lut_offset",
-    "first_hit_lut_count",
-    "first_hit_lut_index",
-    "first_hit_packed",
-    "first_hit_alpha_bits",
-    "colour_r_bits",
-    "colour_a_bits",
-    "first_opacity_bits",
-    "hit1_alpha_bits",
-    "hit2_alpha_bits",
-    "first_hit_layer_alpha_bits",
-    "first_hit_sample_alpha_bits",
-];
-
-/// Mirrors `PortableDvrSceneFrameInput::render_cpu`.  Records remain word-addressed so all four
-/// scalar pages are statically bound and channel ownership never becomes a device address.
-///
-/// The final binding is a single-invocation trace of the decoded ray, channel record, scalar,
-/// transfer lookup and composition state.  Only pixel zero writes it, so it costs one invocation
-/// per frame and makes a data-handoff fault nameable instead of appearing as a transparent frame.
-const SCENE_DVR_SHADER: &str = r#"
-@group(0) @binding(0) var<storage,read> page0:array<u32>;
-@group(0) @binding(1) var<storage,read> page1:array<u32>;
-@group(0) @binding(2) var<storage,read> page2:array<u32>;
-@group(0) @binding(3) var<storage,read> page3:array<u32>;
-@group(0) @binding(4) var<storage,read> metadata:array<u32>;
-@group(0) @binding(5) var<storage,read> rays:array<u32>;
-@group(0) @binding(6) var<storage,read_write> output:array<u32>;
-struct Params { width:u32, height:u32, layer_count:u32, channel_count:u32, page0_len:u32, page1_len:u32, page2_len:u32, page3_len:u32, step_bits:u32, layer_words:u32, lut_words:u32, page_capacity:u32, page_probes:u32, request_capacity:u32, request_probes:u32, opacity_reference_bits:u32, };
-@group(0) @binding(7) var<uniform> p:Params;
-// `wgpu::Limits::default()` allows eight storage buffers per compute stage, and this pass already
-// used all eight. The residency map is therefore packed into the metadata buffer and the trace
-// into the tail of the output buffer, leaving one slot for the atomic request table, which cannot
-// share a read-only binding.
-@group(0) @binding(8) var<storage,read_write> requests:array<atomic<u32>>;
-const EMPTY:u32 = 0xffffffffu;
-const LOCATION_WORD_BITS:u32 = 24u;
-const LOCATION_MAX_WORD:u32 = 0x00ffffffu;
-fn feedback_hash(value:u32)->u32 {
-  var word=value;
-  word = word ^ (word >> 16u);
-  word = word * 0x7feb352du;
-  word = word ^ (word >> 15u);
-  word = word * 0x846ca68bu;
-  return word ^ (word >> 16u);
-}
-fn record_request(key:u32) {
-  let first=feedback_hash(key) % p.request_capacity;
-  let probes=min(p.request_probes, p.request_capacity);
-  for(var probe=0u; probe<probes; probe=probe+1u) {
-    let slot=(first+probe) % p.request_capacity;
-    for(var attempt=0u; attempt<4u; attempt=attempt+1u) {
-      let observed=atomicLoad(&requests[slot]);
-      if(observed==key) { return; }
-      if(observed!=EMPTY) { break; }
-      let result=atomicCompareExchangeWeak(&requests[slot], EMPTY, key);
-      if(result.exchanged) { return; }
-      if(result.old_value==key) { return; }
-      if(result.old_value!=EMPTY) { break; }
-    }
-  }
-}
-fn byte(word:u32, shift:u32)->f32 { return f32((word >> shift) & 255u) / 255.0; }
-// Beer-Lambert step correction.  A fully opaque classification makes the base exactly zero, where
-// `pow` is undefined in SPIR-V/GLSL and returns NaN on at least one local driver while Rust's
-// `powf` returns zero.  Branching on that case keeps GPU and CPU-oracle opacity identical.
-fn step_corrected_alpha(opacity:f32, exponent:f32)->f32 {
-  let base=1.0-opacity;
-  if(base<=0.0){return 1.0;}
-  return 1.0-pow(base,exponent);
-}
-// Metadata header: layer word count, absolute LUT base, absolute residency-map base, reserved.
-fn scene_word(index:u32)->u32 { return metadata[4u+index]; }
-fn page_table_word(index:u32)->u32 { return metadata[metadata[2u]+index]; }
-fn page_word(page:u32, word:u32)->u32 { if(page==0u){return page0[word];} if(page==1u){return page1[word];} if(page==2u){return page2[word];} return page3[word]; }
-fn page_len(page:u32)->u32 { if(page==0u){return p.page0_len;} if(page==1u){return p.page1_len;} if(page==2u){return p.page2_len;} return p.page3_len; }
-fn channel_scalar(first:u32, count:u32, linear:u32)->u32 {
-  var remaining=linear;
-  for(var offset=0u; offset<count; offset=offset+1u) { let page=first+offset; let length=page_len(page); if(remaining<length) { return page_word(page, remaining); } remaining=remaining-length; }
-  return 0u;
-}
-// Demand-resident fetch. Mirrors `PortableChunkedChannel::resolve`: the intra-chunk stride is the
-// chunk's clipped logical extent, and the page-table ordinal is plan-relative so the channel's own
-// first page is added back. A miss contributes nothing to this pass and records its key.
-struct ResidentScalar { present:bool, value:u32 };
-fn resident_scalar(base:u32, first:u32, voxel:vec3u, dims:vec3u)->ResidentScalar {
-  let shape=vec3u(scene_word(base+16u), scene_word(base+17u), scene_word(base+18u));
-  let level=scene_word(base+19u);
-  let counts=vec3u(scene_word(base+20u), scene_word(base+21u), scene_word(base+22u));
-  let coordinate=voxel/shape;
-  let chunk_index=coordinate.x + counts.x*(coordinate.y + counts.y*coordinate.z);
-  let origin=coordinate*shape;
-  let logical=min(shape, dims-origin);
-  let local=voxel-origin;
-  let offset=local.x + logical.x*(local.y + logical.y*local.z);
-  let key=(level << LOCATION_WORD_BITS) | chunk_index;
-  let slot_base=feedback_hash(key) % p.page_capacity;
-  let probes=min(p.page_probes, p.page_capacity);
-  for(var probe=0u; probe<probes; probe=probe+1u) {
-    let slot=(slot_base+probe) % p.page_capacity;
-    let entry=page_table_word(slot);
-    if(entry==key) {
-      let packed=page_table_word(p.page_capacity+slot);
-      let page=first + (packed >> LOCATION_WORD_BITS);
-      return ResidentScalar(true, page_word(page, (packed & LOCATION_MAX_WORD) + offset));
-    }
-    if(entry==EMPTY) { break; }
-  }
-  record_request(key);
-  return ResidentScalar(false, 0u);
-}
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id:vec3u) {
-  let pixel=id.x; let pixels=p.width*p.height; if(pixel>=pixels){return;}
-  let traced=pixel==0u;
-  let ray_base=pixel*8u;
-  let origin=vec3f(bitcast<f32>(rays[ray_base]),bitcast<f32>(rays[ray_base+1u]),bitcast<f32>(rays[ray_base+2u]));
-  let direction=vec3f(bitcast<f32>(rays[ray_base+3u]),bitcast<f32>(rays[ray_base+4u]),bitcast<f32>(rays[ray_base+5u]));
-  let near=bitcast<f32>(rays[ray_base+6u]); let far=bitcast<f32>(rays[ray_base+7u]); let step_size=bitcast<f32>(p.step_bits);
-  var colour=vec4f(0.0); var first=bitcast<f32>(0x7f800000u); var has_first=false;
-  let steps=u32(ceil((far-near)/step_size));
-  var executed=0u; var hits=0u;
-  let trace_base=pixels*2u;
-  if(traced) {
-    output[trace_base]=steps; output[trace_base+1u]=rays[ray_base];
-    output[trace_base+2u]=rays[ray_base+5u]; output[trace_base+3u]=rays[ray_base+6u];
-    output[trace_base+4u]=rays[ray_base+7u]; output[trace_base+5u]=p.step_bits;
-    output[trace_base+6u]=p.layer_count; output[trace_base+7u]=metadata[0u];
-    output[trace_base+8u]=metadata[1u];
-  }
-  for(var step=0u; step<steps; step=step+1u) {
-    let distance=near+(f32(step)+0.5)*step_size; if(distance>=far){break;}
-    executed=executed+1u;
-    let point=origin+direction*distance; var sample=vec4f(0.0);
-    for(var layer_index=0u; layer_index<4u; layer_index=layer_index+1u) {
-      if(layer_index<p.layer_count) {
-      let layer_base=layer_index*2u; let channel_offset=scene_word(layer_base); let channel_count=scene_word(layer_base+1u); var layer_sample=vec4f(0.0);
-      for(var local_channel=0u; local_channel<4u; local_channel=local_channel+1u) {
-        if(local_channel<channel_count) {
-        let base=metadata[0u]+(channel_offset+local_channel)*24u; let dims=vec3u(scene_word(base),scene_word(base+1u),scene_word(base+2u));
-        let minimum=vec3f(bitcast<f32>(scene_word(base+5u)),bitcast<f32>(scene_word(base+6u)),bitcast<f32>(scene_word(base+7u)));
-        let maximum=vec3f(bitcast<f32>(scene_word(base+8u)),bitcast<f32>(scene_word(base+9u)),bitcast<f32>(scene_word(base+10u)));
-        if(point.x >= minimum.x && point.y >= minimum.y && point.z >= minimum.z && point.x < maximum.x && point.y < maximum.y && point.z < maximum.z) {
-          let coordinate=vec3u(floor((point-minimum)/(maximum-minimum)*vec3f(dims)));
-          let linear=coordinate.x+dims.x*(coordinate.y+dims.y*coordinate.z);
-          var scalar=0u;
-          if(scene_word(base+15u)==1u) {
-            let resident=resident_scalar(base, scene_word(base+3u), coordinate, dims);
-            if(!resident.present) { continue; }
-            scalar=resident.value;
-          } else {
-            scalar=channel_scalar(scene_word(base+3u),scene_word(base+4u),linear);
-          }
-          let value=f32(scalar);
-          let lut_offset=scene_word(base+11u); let lut_count=scene_word(base+12u);
-          let lo=bitcast<f32>(scene_word(base+13u)); let hi=bitcast<f32>(scene_word(base+14u));
-          let normalized=max(0.0,(value-lo)/(hi-lo));
-          let index=min(u32(normalized*f32(lut_count)),lut_count-1u);
-          let packed=metadata[metadata[1u]+lut_offset+index];
-          let alpha=step_corrected_alpha(byte(packed,24u),step_size/bitcast<f32>(p.opacity_reference_bits)); let remaining=1.0-layer_sample.a;
-          if(traced && hits==0u) {
-            output[trace_base+11u]=step; output[trace_base+12u]=base; output[trace_base+13u]=dims.x; output[trace_base+14u]=linear;
-            output[trace_base+15u]=u32(value); output[trace_base+16u]=lut_offset; output[trace_base+17u]=lut_count; output[trace_base+18u]=index;
-            output[trace_base+19u]=packed; output[trace_base+20u]=bitcast<u32>(alpha);
-          }
-          if(traced && hits==1u){output[trace_base+24u]=bitcast<u32>(alpha);}
-          if(traced && hits==2u){output[trace_base+25u]=bitcast<u32>(alpha);}
-          hits=hits+1u;
-          layer_sample=vec4f(layer_sample.rgb+remaining*alpha*vec3f(byte(packed,0u),byte(packed,8u),byte(packed,16u)),layer_sample.a+remaining*alpha);
-        }
-        }
-      }
-      if(traced && hits>0u && output[trace_base+26u]==0u){output[trace_base+26u]=bitcast<u32>(layer_sample.a);}
-      let remaining=1.0-sample.a; sample=vec4f(sample.rgb+remaining*layer_sample.rgb,sample.a+remaining*layer_sample.a);
-      }
-    }
-    if(traced && hits>0u && output[trace_base+27u]==0u){output[trace_base+27u]=bitcast<u32>(sample.a);}
-    if(!has_first && sample.a>0.0){first=distance;has_first=true;}
-    let remaining=1.0-colour.a; colour=vec4f(colour.rgb+remaining*sample.rgb,colour.a+remaining*sample.a);
-    if(colour.a>=0.95){colour=vec4f(colour.rgb,1.0);break;}
-  }
-  output[pixel]=u32(colour.r*255.0)|(u32(colour.g*255.0)<<8u)|(u32(colour.b*255.0)<<16u)|(u32(colour.a*255.0)<<24u);
-  output[pixels+pixel]=bitcast<u32>(first);
-  if(traced) {
-    output[trace_base+9u]=executed; output[trace_base+10u]=hits; output[trace_base+21u]=bitcast<u32>(colour.r);
-    output[trace_base+22u]=bitcast<u32>(colour.a); output[trace_base+23u]=bitcast<u32>(first);
-  }
-}
-"#;
+pub use palace_core::gpu::{
+    scene_dvr_dispatch, scene_frame_from_output, SceneDvrDispatch, SCENE_DVR_SHADER,
+    SCENE_TRACE_LABELS, SCENE_TRACE_WORDS,
+};
 
 #[cfg(test)]
 mod tests {
