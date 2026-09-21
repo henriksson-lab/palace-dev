@@ -2440,7 +2440,9 @@ dependencies = [
 name = "newvolim-scene"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3163,6 +3165,7 @@ dependencies = [
 name = "palace-wgpu"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "palace-core",
  "pollster",
  "wgpu",

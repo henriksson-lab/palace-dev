@@ -1574,7 +1574,7 @@ pub trait PortableOperatorRecorder {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PortableTensorPage {
     owner: u64,
-    words: Vec<u32>,
+    words: std::sync::Arc<Vec<u32>>,
 }
 
 /// Scalar types that can cross the CPU-chunk/portable-page boundary losslessly.
@@ -2213,7 +2213,7 @@ impl PortableTensorPage {
     pub const MAX_WORDS: usize = 4 * 1024 * 1024 / std::mem::size_of::<u32>();
 
     pub fn new(owner: u64, words: Vec<u32>) -> Option<Self> {
-        (owner != 0 && words.len() <= Self::MAX_WORDS).then_some(Self { owner, words })
+        (owner != 0 && words.len() <= Self::MAX_WORDS).then_some(Self { owner, words: std::sync::Arc::new(words) })
     }
 
     pub const fn owner(&self) -> u64 {
@@ -2223,7 +2223,7 @@ impl PortableTensorPage {
         &self.words
     }
     pub fn into_words(self) -> Vec<u32> {
-        self.words
+        std::sync::Arc::try_unwrap(self.words).unwrap_or_else(|words| (*words).clone())
     }
 
     /// Convert the viewer's common `u16` scalar tensor page to portable `u32` storage without
@@ -5515,7 +5515,9 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
         let minimum=vec3f(bitcast<f32>(scene_word(base+5u)),bitcast<f32>(scene_word(base+6u)),bitcast<f32>(scene_word(base+7u)));
         let maximum=vec3f(bitcast<f32>(scene_word(base+8u)),bitcast<f32>(scene_word(base+9u)),bitcast<f32>(scene_word(base+10u)));
         if(point.x >= minimum.x && point.y >= minimum.y && point.z >= minimum.z && point.x < maximum.x && point.y < maximum.y && point.z < maximum.z) {
-          let coordinate=vec3u(floor((point-minimum)/(maximum-minimum)*vec3f(dims)));
+          // Clamped: a point just inside the far face can round up to `dims` in f32, one voxel
+          // past the volume; the CPU oracle clamps the same way.
+          let coordinate=min(vec3u(floor((point-minimum)/(maximum-minimum)*vec3f(dims))), dims-vec3u(1u));
           let linear=coordinate.x+dims.x*(coordinate.y+dims.y*coordinate.z);
           var scalar=0u;
           if(scene_word(base+15u)==1u) {

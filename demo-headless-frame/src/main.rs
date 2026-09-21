@@ -64,6 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 root,
                 frame_size,
                 CameraControls {
+                    focus_xyz: None,
+                    orientation: None,
                     orbit_delta: [args.orbit_x, args.orbit_y],
                     zoom: args.zoom,
                 },

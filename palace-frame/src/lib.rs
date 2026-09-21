@@ -41,15 +41,20 @@ impl FrameSize {
     }
 }
 
-/// User-controlled offset applied to Palace's camera fitted to a volume.
+/// User-controlled orientation and zoom applied to Palace's fitted volume camera.
 ///
-/// Orbit is expressed in the integral drag units accepted by Palace's trackball, and zoom is a
-/// multiplicative distance factor. This avoids exposing Palace matrices or device state across
-/// the desktop/UI boundary.
+/// The 3D pane sends a unit quaternion in physical XYZ so each drag can rotate around the
+/// current screen axes. Older clients may still send cumulative integer turntable drags.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraControls {
     pub orbit_delta: [i32; 2],
     pub zoom: f32,
+    /// Target within the reference volume, as normalized physical XYZ coordinates.
+    /// Omitted controls retain the fitted volume centre.
+    pub focus_xyz: Option<[f32; 3]>,
+    /// A unit XYZW quaternion rotating the fitted camera in physical XYZ. When present it
+    /// supersedes the legacy turntable drag and allows camera-local rotations at every angle.
+    pub orientation: Option<[f32; 4]>,
 }
 
 /// A normalized Palace-local camera ray for one top-left image pixel.
@@ -62,6 +67,17 @@ pub struct CameraControls {
 pub struct CameraRay {
     pub origin: [f32; 3],
     pub direction: [f32; 3],
+}
+
+/// The fitted perspective camera before per-pixel directions are expanded. All vectors use the
+/// volume's raw axis order; a client can send these few words instead of a ray for every pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraRayBasis {
+    pub origin: [f32; 3],
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub focal_scale: f32,
 }
 
 /// A Palace-local point projected by the same fitted perspective camera used for a frame.
@@ -79,6 +95,8 @@ impl Default for CameraControls {
         Self {
             orbit_delta: [0, 0],
             zoom: 1.0,
+            focus_xyz: None,
+            orientation: None,
         }
     }
 }
@@ -98,6 +116,15 @@ impl CameraControls {
                 .orbit_delta
                 .iter()
                 .any(|delta| delta.unsigned_abs() > MAX_ORBIT_DELTA as u32)
+            || self.orientation.is_some_and(|quaternion| {
+                let length_squared: f32 = quaternion.iter().map(|value| value * value).sum();
+                quaternion.iter().any(|value| !value.is_finite())
+                    || !length_squared.is_finite()
+                    || !(0.99..=1.01).contains(&length_squared)
+            })
+            || self.focus_xyz.is_some_and(|focus| {
+                focus.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            })
         {
             return Err(FrameError::InvalidCamera {
                 orbit_delta: self.orbit_delta,
@@ -468,6 +495,36 @@ pub fn project_point_for_local_zarr(
     )
 }
 
+/// Project a raw-array point with a camera basis fitted once for the whole frame.
+/// Annotation overlays call this for many vertices; reopening a Zarr source per vertex is
+/// unnecessary once the caller has the reference volume's dimensions and spacing.
+pub fn project_point_with_basis(
+    basis: CameraRayBasis,
+    frame_size: FrameSize,
+    point: [f32; 3],
+) -> Option<CameraProjection> {
+    if point.iter().any(|value| !value.is_finite()) { return None; }
+    let origin: Vector<D3, f32> = basis.origin.into();
+    let forward: Vector<D3, f32> = basis.forward.into();
+    let right: Vector<D3, f32> = basis.right.into();
+    let up: Vector<D3, f32> = basis.up.into();
+    let relative = Vector::<D3, f32>::from(point) - origin;
+    let forward_distance: f32 = relative.dot(&forward);
+    if !forward_distance.is_finite() || forward_distance <= f32::EPSILON { return None; }
+    let aspect = frame_size.width as f32 / frame_size.height as f32;
+    let horizontal = relative.dot(&right) / (forward_distance * aspect * basis.focal_scale);
+    let vertical = relative.dot(&up) / (forward_distance * basis.focal_scale);
+    let ray_distance = relative.length();
+    if !horizontal.is_finite() || !vertical.is_finite() || !ray_distance.is_finite() { return None; }
+    Some(CameraProjection {
+        pixel: [
+            ((horizontal + 1.0) * 0.5 * frame_size.width as f32) - 0.5,
+            ((1.0 - vertical) * 0.5 * frame_size.height as f32) - 0.5,
+        ],
+        ray_distance,
+    })
+}
+
 fn load_local_zarr_volume(
     root: impl AsRef<Path>,
 ) -> Result<LODVolumeOperator<StaticElementType<f32>>, FrameError> {
@@ -654,6 +711,18 @@ pub fn camera_rays_for_geometry(
     )
 }
 
+pub fn camera_ray_basis_for_geometry(
+    dimensions_zyx: [u32; 3],
+    spacing_zyx: [f32; 3],
+    controls: CameraControls,
+) -> Result<CameraRayBasis, FrameError> {
+    camera_ray_basis_for_volume(
+        volume_metadata_for_geometry(dimensions_zyx),
+        palace_core::array::VolumeEmbeddingData { spacing: spacing_zyx.into() },
+        controls,
+    )
+}
+
 /// Every pixel's fitted camera ray for an authorized local Zarr source, opening it **once**.
 ///
 /// [`camera_ray_for_local_zarr`] opens the dataset on every call, so building a frame's ray table
@@ -679,14 +748,12 @@ fn camera_rays_for_volume(
     frame_size: FrameSize,
     controls: CameraControls,
 ) -> Result<Vec<CameraRay>, FrameError> {
-    let camera = camera_for_volume(metadata, embedding, controls)?;
-    let origin = camera.trackball.eye + camera.trackball.center;
-    let forward = (-camera.trackball.eye).normalized();
-    let right = forward.cross(camera.trackball.up).normalized();
-    let up = right.cross(forward).normalized();
-    let focal_scale = (camera.fov.to_radians() * 0.5).tan();
+    let basis = camera_ray_basis_for_volume(metadata, embedding, controls)?;
+    let forward: Vector<D3, f32> = basis.forward.into();
+    let right: Vector<D3, f32> = basis.right.into();
+    let up: Vector<D3, f32> = basis.up.into();
+    let focal_scale = basis.focal_scale;
     let aspect = frame_size.width as f32 / frame_size.height as f32;
-    let origin = [origin[0], origin[1], origin[2]];
     let count = (frame_size.width as usize) * (frame_size.height as usize);
     let mut rays = Vec::with_capacity(count);
     for y in 0..frame_size.height {
@@ -698,12 +765,31 @@ fn camera_rays_for_volume(
                 + up.scale(vertical * focal_scale))
             .normalized();
             rays.push(CameraRay {
-                origin,
+                origin: basis.origin,
                 direction: [direction[0], direction[1], direction[2]],
             });
         }
     }
     Ok(rays)
+}
+
+fn camera_ray_basis_for_volume(
+    metadata: VolumeMetaData,
+    embedding: palace_core::array::VolumeEmbeddingData,
+    controls: CameraControls,
+) -> Result<CameraRayBasis, FrameError> {
+    let camera = camera_for_volume(metadata, embedding, controls)?;
+    let origin = camera.trackball.eye + camera.trackball.center;
+    let forward = (-camera.trackball.eye).normalized();
+    let right = forward.cross(camera.trackball.up).normalized();
+    let up = right.cross(forward).normalized();
+    Ok(CameraRayBasis {
+        origin: [origin[0], origin[1], origin[2]],
+        forward: [forward[0], forward[1], forward[2]],
+        right: [right[0], right[1], right[2]],
+        up: [up[0], up[1], up[2]],
+        focal_scale: (camera.fov.to_radians() * 0.5).tan(),
+    })
 }
 
 fn volume_metadata_for_geometry(dimensions_zyx: [u32; 3]) -> VolumeMetaData {
@@ -720,6 +806,16 @@ pub const ORBIT_RADIANS_PER_PIXEL: f32 = 0.01;
 /// The tilt stops short of the poles so the turntable's `up` never lies along the view.
 pub const MAX_PITCH_RADIANS: f32 = 89.0 * std::f32::consts::PI / 180.0;
 
+fn rotate_xyz(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, w] = quaternion;
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let first = cross([x, y, z], vector);
+    let second = cross([x, y, z], first);
+    std::array::from_fn(|axis| vector[axis] + 2.0 * (w * first[axis] + second[axis]))
+}
+
 fn camera_for_volume(
     metadata: VolumeMetaData,
     embedding: palace_core::array::VolumeEmbeddingData,
@@ -727,29 +823,48 @@ fn camera_for_volume(
 ) -> Result<CameraState, FrameError> {
     let controls = controls.validate()?;
     let mut camera = CameraState::for_volume(metadata, embedding, 30.0);
-    // A turntable: `orbit_delta` is the total screen drag, `[dx, dy]` in pixels; `dx` spins the
-    // camera about the volume's vertical axis (image y) and `dy` tilts it above or below the
-    // equator, clamped short of the poles so `up` stays defined. Both are true rotations of the
-    // fitted eye about the centre, so any drag length composes as a rotation. (Palace's own
-    // `pan_around` nudges the look vector additively — fine for one mouse event, but applied
-    // once with a whole drag it saturates at 90° and turns about a drifting axis; and its 2-D
-    // vectors are `(y, x)`, which had swapped the axes outright. Found by the user on
-    // 2026-09-20; `horizontal_orbit_yaws_and_vertical_orbit_pitches` pins the semantics: the
-    // near face follows the pointer.)
-    let [dx, dy] = controls.orbit_delta;
-    let yaw = dx as f32 * ORBIT_RADIANS_PER_PIXEL;
-    let pitch = (dy as f32 * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH_RADIANS, MAX_PITCH_RADIANS);
-    let distance = camera.trackball.eye.length();
-    let (sin_yaw, cos_yaw) = yaw.sin_cos();
-    let (sin_pitch, cos_pitch) = pitch.sin_cos();
-    // Palace stores (z, y, x); the fitted eye sits on +z with y up.
-    camera.trackball.eye = [
-        distance * cos_pitch * cos_yaw,
-        distance * sin_pitch,
-        -distance * cos_pitch * sin_yaw,
-    ]
-    .into();
-    camera.trackball.up = [0.0_f32, 1.0, 0.0].into();
+    if let Some(focus_xyz) = controls.focus_xyz {
+        let shape = metadata.dimensions.raw().f32();
+        let physical_size = embedding.spacing * shape;
+        camera.trackball.center = [
+            physical_size[0] * focus_xyz[2],
+            physical_size[1] * focus_xyz[1],
+            physical_size[2] * focus_xyz[0],
+        ].into();
+    }
+    if let Some(mut orientation) = controls.orientation {
+        let norm = orientation.iter().map(|component| component * component).sum::<f32>().sqrt();
+        orientation.iter_mut().for_each(|component| *component /= norm);
+        let distance = camera.trackball.eye.length();
+        let eye = rotate_xyz(orientation, [0.0, 0.0, distance]);
+        let up = rotate_xyz(orientation, [0.0, 1.0, 0.0]);
+        camera.trackball.eye = [eye[2], eye[1], eye[0]].into();
+        camera.trackball.up = [up[2], up[1], up[0]].into();
+    } else {
+        // A turntable: `orbit_delta` is the total screen drag, `[dx, dy]` in pixels; `dx` spins the
+        // camera about the volume's vertical axis (image y) and `dy` tilts it above or below the
+        // equator, clamped short of the poles so `up` stays defined. Both are true rotations of the
+        // fitted eye about the centre, so any drag length composes as a rotation. (Palace's own
+        // `pan_around` nudges the look vector additively — fine for one mouse event, but applied
+        // once with a whole drag it saturates at 90° and turns about a drifting axis; and its 2-D
+        // vectors are `(y, x)`, which had swapped the axes outright. Found by the user on
+        // 2026-09-20; `horizontal_orbit_yaws_and_vertical_orbit_pitches` pins the semantics: the
+        // near face follows the pointer.)
+        let [dx, dy] = controls.orbit_delta;
+        let yaw = dx as f32 * ORBIT_RADIANS_PER_PIXEL;
+        let pitch = (dy as f32 * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH_RADIANS, MAX_PITCH_RADIANS);
+        let distance = camera.trackball.eye.length();
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = pitch.sin_cos();
+        // Palace stores (z, y, x); the fitted eye sits on +z with y up.
+        camera.trackball.eye = [
+            distance * cos_pitch * cos_yaw,
+            distance * sin_pitch,
+            -distance * cos_pitch * sin_yaw,
+        ]
+        .into();
+        camera.trackball.up = [0.0_f32, 1.0, 0.0].into();
+    }
     // `move_inout` uses a delta where zero preserves distance. Convert the safer
     // multiplicative control into that representation.
     camera.trackball.move_inout(10.0 * (1.0 - controls.zoom));
@@ -798,34 +913,8 @@ fn project_point_for_volume(
     controls: CameraControls,
     point: [f32; 3],
 ) -> Result<Option<CameraProjection>, FrameError> {
-    if point.iter().any(|value| !value.is_finite()) {
-        return Ok(None);
-    }
-    let camera = camera_for_volume(metadata, embedding, controls)?;
-    let origin = camera.trackball.eye + camera.trackball.center;
-    let forward = (-camera.trackball.eye).normalized();
-    let right = forward.cross(camera.trackball.up).normalized();
-    let up = right.cross(forward).normalized();
-    let relative = Vector::<D3, f32>::from(point) - origin;
-    let forward_distance: f32 = relative.dot(&forward);
-    if !forward_distance.is_finite() || forward_distance <= f32::EPSILON {
-        return Ok(None);
-    }
-    let focal_scale = (camera.fov.to_radians() * 0.5).tan();
-    let aspect = frame_size.width as f32 / frame_size.height as f32;
-    let horizontal = relative.dot(&right) / (forward_distance * aspect * focal_scale);
-    let vertical = relative.dot(&up) / (forward_distance * focal_scale);
-    let ray_distance = relative.length();
-    if !horizontal.is_finite() || !vertical.is_finite() || !ray_distance.is_finite() {
-        return Ok(None);
-    }
-    Ok(Some(CameraProjection {
-        pixel: [
-            ((horizontal + 1.0) * 0.5 * frame_size.width as f32) - 0.5,
-            ((1.0 - vertical) * 0.5 * frame_size.height as f32) - 0.5,
-        ],
-        ray_distance,
-    }))
+    let basis = camera_ray_basis_for_volume(metadata, embedding, controls)?;
+    Ok(project_point_with_basis(basis, frame_size, point))
 }
 
 fn render_frame_png(
@@ -865,12 +954,16 @@ mod tests {
     fn camera_controls_reject_nonfinite_or_unbounded_input() {
         assert!(CameraControls::default().validate().is_ok());
         assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
             orbit_delta: [10_001, 0],
             zoom: 1.0,
         }
         .validate()
         .is_err());
         assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
             orbit_delta: [0, 0],
             zoom: f32::NAN,
         }
@@ -895,6 +988,26 @@ mod tests {
         assert_eq!(ray.direction, [-1.0, 0.0, 0.0]);
         assert!((ray.origin[0] - (8.0 + (16.0_f32 * 3.0_f32.sqrt() * 1.5))).abs() < 1e-5);
         assert_eq!(&ray.origin[1..], &[8.0, 8.0]);
+    }
+
+    #[test]
+    fn normalized_focus_moves_the_orbit_target_to_the_slice_point() {
+        let dimensions = [10, 20, 30]; // ZYX
+        let spacing = [2.0, 3.0, 4.0];
+        let focus = [0.75, 0.25, 0.6]; // XYZ
+        let controls = CameraControls {
+            orbit_delta: [0, 0], zoom: 1.0, focus_xyz: Some(focus),
+            orientation: Some([0.0, -0.24740396, 0.0, 0.9689124]),
+        };
+        let basis = camera_ray_basis_for_geometry(dimensions, spacing, controls).unwrap();
+        let target = [12.0, 15.0, 90.0]; // physical ZYX
+        let from_eye: [f32; 3] = std::array::from_fn(|axis| target[axis] - basis.origin[axis]);
+        let distance = from_eye.iter().map(|value| value * value).sum::<f32>().sqrt();
+        for axis in 0..3 {
+            assert!((from_eye[axis] / distance - basis.forward[axis]).abs() < 1e-5);
+        }
+        assert!(CameraControls { focus_xyz: Some([1.01, 0.5, 0.5]), ..controls }.validate().is_err());
+        assert!(CameraControls { focus_xyz: Some([f32::NAN, 0.5, 0.5]), ..controls }.validate().is_err());
     }
 
     #[test]
@@ -926,6 +1039,8 @@ mod tests {
         };
         let frame_size = FrameSize::new(11, 7).unwrap();
         let controls = CameraControls {
+            focus_xyz: None,
+            orientation: None,
             orbit_delta: [37, -19],
             zoom: 1.2,
         };
@@ -961,6 +1076,8 @@ mod tests {
         };
         let frame_size = FrameSize::new(11, 7).unwrap();
         let controls = CameraControls {
+            focus_xyz: None,
+            orientation: None,
             orbit_delta: [37, -19],
             zoom: 1.2,
         };
@@ -1123,10 +1240,14 @@ mod tests {
         for controls in [
             CameraControls::default(),
             CameraControls {
+                focus_xyz: None,
+                orientation: None,
                 orbit_delta: [7, -3],
                 zoom: 1.0,
             },
             CameraControls {
+                focus_xyz: None,
+                orientation: None,
                 orbit_delta: [0, 0],
                 zoom: 1.4,
             },
@@ -1169,10 +1290,14 @@ mod tests {
         for controls in [
             CameraControls::default(),
             CameraControls {
+                focus_xyz: None,
+                orientation: None,
                 orbit_delta: [5, -9],
                 zoom: 1.0,
             },
             CameraControls {
+                focus_xyz: None,
+                orientation: None,
                 orbit_delta: [0, 0],
                 zoom: 0.7,
             },
@@ -1208,10 +1333,14 @@ mod tests {
         for controls in [
             CameraControls::default(),
             CameraControls {
+                focus_xyz: None,
+                orientation: None,
                 orbit_delta: [-4, 6],
                 zoom: 1.0,
             },
             CameraControls {
+                focus_xyz: None,
+                orientation: None,
                 orbit_delta: [0, 0],
                 zoom: 1.3,
             },

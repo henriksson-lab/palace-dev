@@ -6,6 +6,7 @@ license = "MPL-2.0"
 description = "Bounded portable WGPU recorder for Palace operators"
 
 [dependencies]
+bytemuck = "1"
 palace-core = { path = "../palace-core", default-features = false }
 wgpu = "30"
 

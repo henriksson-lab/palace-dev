@@ -1582,8 +1582,11 @@ pub fn scene_divergence_report(
     "portable scene DVR WGPU output diverges from the CPU oracle in attachment shape".to_owned()
 }
 
-fn words_to_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|word| word.to_ne_bytes()).collect()
+fn words_to_bytes(words: &[u32]) -> &[u8] {
+    // WGPU copies the bytes in `write_buffer` before returning. Borrowing the native word
+    // representation avoids allocating and filling another large byte vector for every page
+    // and every camera-ray table on every frame.
+    bytemuck::cast_slice(words)
 }
 fn layout_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
