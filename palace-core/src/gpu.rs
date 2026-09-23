@@ -739,10 +739,7 @@ impl PortableDvrSceneFrameInput {
                 let residency = channel.residency();
                 let counts = residency
                     .and_then(|residency| {
-                        PortableChunkGrid::new(
-                            volume.dimensions_xyz(),
-                            residency.chunk_shape_xyz(),
-                        )
+                        PortableChunkGrid::new(volume.dimensions_xyz(), residency.chunk_shape_xyz())
                     })
                     .map(|grid| grid.counts_xyz())
                     .unwrap_or_default();
@@ -1348,7 +1345,12 @@ impl PortableAffineResampleLayout {
         output_logical_dimensions: Vec<u32>,
         output_memory_dimensions: Vec<u32>,
     ) -> Option<Self> {
-        let layout = Self::new(input_dimensions, output_dimensions.clone(), out_to_in, border)?;
+        let layout = Self::new(
+            input_dimensions,
+            output_dimensions.clone(),
+            out_to_in,
+            border,
+        )?;
         let rank = layout.input_dimensions.len();
         if output_begin.len() != rank
             || output_logical_dimensions.len() != rank
@@ -2195,8 +2197,8 @@ impl PortableRechunkStream {
             let words = window.layout.input_words();
             let slice = input.get(window.input_offset..window.input_offset + words)?;
             let produced = window.layout.rechunk_words(slice)?;
-            let destination = output
-                .get_mut(window.output_offset..window.output_offset + produced.len())?;
+            let destination =
+                output.get_mut(window.output_offset..window.output_offset + produced.len())?;
             destination.copy_from_slice(&produced);
         }
         Some(output)
@@ -2213,7 +2215,10 @@ impl PortableTensorPage {
     pub const MAX_WORDS: usize = 4 * 1024 * 1024 / std::mem::size_of::<u32>();
 
     pub fn new(owner: u64, words: Vec<u32>) -> Option<Self> {
-        (owner != 0 && words.len() <= Self::MAX_WORDS).then_some(Self { owner, words: std::sync::Arc::new(words) })
+        (owner != 0 && words.len() <= Self::MAX_WORDS).then_some(Self {
+            owner,
+            words: std::sync::Arc::new(words),
+        })
     }
 
     pub const fn owner(&self) -> u64 {
@@ -2925,8 +2930,8 @@ impl PortableAnnotationCompositeInput {
                 if length_squared == 0.0 {
                     return round(a).then(|| hit(a[2]))?;
                 }
-                let projected = ((pixel[0] - a[0]) * along[0] + (pixel[1] - a[1]) * along[1])
-                    / length_squared;
+                let projected =
+                    ((pixel[0] - a[0]) * along[0] + (pixel[1] - a[1]) * along[1]) / length_squared;
                 let t = projected.clamp(0.0, 1.0);
                 let closest = [a[0] + t * along[0], a[1] + t * along[1], 0.0];
                 round(closest).then(|| hit(a[2] + t * (b[2] - a[2])))?
@@ -2938,8 +2943,8 @@ impl PortableAnnotationCompositeInput {
                 let ab = cross(a, b, pixel);
                 let bc = cross(b, c, pixel);
                 let ca = cross(c, a, pixel);
-                let covered = (ab >= 0.0 && bc >= 0.0 && ca >= 0.0)
-                    || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0);
+                let covered =
+                    (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0);
                 let denominator = cross(a, b, [c[0], c[1]]);
                 if !covered || denominator.abs() <= 1e-6 {
                     return None;
@@ -3065,7 +3070,9 @@ pub enum PortableChunkPlanOutcome {
     /// The demanded working set is valid but cannot be represented within the portable page
     /// bound. The caller must fall back to Vulkan deterministically; truncating the request would
     /// silently render a partial volume.
-    ExceedsPortableBound { required_pages: usize },
+    ExceedsPortableBound {
+        required_pages: usize,
+    },
 }
 
 /// A bounded, deterministic page/residency plan for one level's demanded chunks.
@@ -3122,11 +3129,9 @@ impl PortableChunkPlan {
         let mut used = Self::PAGE_WORDS;
         for chunk_index in indices {
             let logical_xyz = grid.chunk_logical_xyz(chunk_index)?;
-            let words = logical_xyz
-                .into_iter()
-                .try_fold(1_usize, |total, extent| {
-                    usize::try_from(extent).ok()?.checked_mul(total)
-                })?;
+            let words = logical_xyz.into_iter().try_fold(1_usize, |total, extent| {
+                usize::try_from(extent).ok()?.checked_mul(total)
+            })?;
             if words > Self::PAGE_WORDS {
                 // A single chunk larger than one page is a residency-layout expansion, not
                 // something to split silently across binding slots.
@@ -3457,10 +3462,11 @@ impl PortableChunkedChannel {
         }
         let coordinate: [u32; 3] = std::array::from_fn(|axis| voxel_xyz[axis] / shape[axis]);
         let [x_count, y_count, _] = self.grid.counts_xyz();
-        let chunk_index = coordinate[0]
-            .checked_add(x_count.checked_mul(
-                coordinate[1].checked_add(y_count.checked_mul(coordinate[2])?)?,
-            )?)?;
+        let chunk_index =
+            coordinate[0]
+                .checked_add(x_count.checked_mul(
+                    coordinate[1].checked_add(y_count.checked_mul(coordinate[2])?)?,
+                )?)?;
         let origin: [u32; 3] = std::array::from_fn(|axis| coordinate[axis] * shape[axis]);
         let logical: [u32; 3] =
             std::array::from_fn(|axis| shape[axis].min(dimensions[axis] - origin[axis]));
@@ -3468,10 +3474,7 @@ impl PortableChunkedChannel {
         let offset = local[0].checked_add(
             logical[0].checked_mul(local[1].checked_add(logical[1].checked_mul(local[2])?)?)?,
         )?;
-        Some((
-            PortableFeedbackKey::new(chunk_index, self.level)?,
-            offset,
-        ))
+        Some((PortableFeedbackKey::new(chunk_index, self.level)?, offset))
     }
 
     /// CPU oracle for the shader's demand-resident scalar fetch.
@@ -3871,9 +3874,13 @@ mod tests {
         let mut half = affine_identity();
         half[0][0] = 0.5;
         let input = [10, 11, 12, 13];
-        let repeat =
-            PortableAffineResampleLayout::new(vec![4], vec![8], half, PortableResampleBorder::Repeat)
-                .unwrap();
+        let repeat = PortableAffineResampleLayout::new(
+            vec![4],
+            vec![8],
+            half,
+            PortableResampleBorder::Repeat,
+        )
+        .unwrap();
         assert_eq!(
             repeat.resample_words(&input).unwrap(),
             [10, 11, 11, 12, 12, 13, 13, 13]
@@ -3889,9 +3896,13 @@ mod tests {
         // A negative translation only differs from clamping under Pad0.
         let mut shifted = affine_identity();
         shifted[0][3] = -1.0;
-        let pad =
-            PortableAffineResampleLayout::new(vec![4], vec![4], shifted, PortableResampleBorder::Pad0)
-                .unwrap();
+        let pad = PortableAffineResampleLayout::new(
+            vec![4],
+            vec![4],
+            shifted,
+            PortableResampleBorder::Pad0,
+        )
+        .unwrap();
         assert_eq!(pad.resample_words(&input).unwrap(), [0, 10, 11, 12]);
         let repeat = PortableAffineResampleLayout::new(
             vec![4],
@@ -4150,8 +4161,7 @@ mod tests {
 
     #[test]
     fn portable_annotation_composite_hides_a_primitive_behind_the_first_opacity_surface() {
-        let frame =
-            PortableFrameAttachments::new(1, 1, vec![7, 7, 7, 255], vec![1.0]).unwrap();
+        let frame = PortableFrameAttachments::new(1, 1, vec![7, 7, 7, 255], vec![1.0]).unwrap();
         let behind =
             ProjectedAnnotationPrimitive::point(1, [255, 0, 0], 0.5, [0.0, 0.0, 1.25]).unwrap();
         assert_eq!(
@@ -4204,7 +4214,11 @@ mod tests {
             .unwrap();
         assert_eq!(&composited.rgba[..4], &[255, 255, 0, 255]);
         assert_eq!(&composited.rgba[4..8], &[255, 255, 0, 255]);
-        assert_eq!(&composited.rgba[8..12], &[0, 0, 0, 0], "x=2 is at 1.333, behind the limit");
+        assert_eq!(
+            &composited.rgba[8..12],
+            &[0, 0, 0, 0],
+            "x=2 is at 1.333, behind the limit"
+        );
         assert_eq!(&composited.rgba[12..], &[0, 0, 0, 0]);
 
         let triangle = ProjectedAnnotationPrimitive::triangle(
@@ -4243,7 +4257,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             gpu.rgba,
-            vec![u32::from_le_bytes([1, 2, 3, 4]), u32::from_le_bytes([5, 6, 7, 8])]
+            vec![
+                u32::from_le_bytes([1, 2, 3, 4]),
+                u32::from_le_bytes([5, 6, 7, 8])
+            ]
         );
         assert_eq!(
             gpu.first_opacity_distance,
@@ -4307,7 +4324,9 @@ mod tests {
         let descending = PortableChunkPlan::from_demand(
             2,
             grid,
-            (0..4).rev().map(|index| PortableFeedbackKey::new(index, 2).unwrap()),
+            (0..4)
+                .rev()
+                .map(|index| PortableFeedbackKey::new(index, 2).unwrap()),
             900,
         )
         .unwrap();
@@ -4392,32 +4411,17 @@ mod tests {
         let grid = PortableChunkGrid::new([8, 8, 8], [4, 4, 4]).unwrap();
         // A key naming another level is a caller bug, never silently dropped demand.
         assert_eq!(
-            PortableChunkPlan::from_demand(
-                0,
-                grid,
-                [PortableFeedbackKey::new(0, 1).unwrap()],
-                1
-            ),
+            PortableChunkPlan::from_demand(0, grid, [PortableFeedbackKey::new(0, 1).unwrap()], 1),
             None
         );
         // A chunk index outside the grid is likewise rejected rather than clamped.
         assert_eq!(
-            PortableChunkPlan::from_demand(
-                0,
-                grid,
-                [PortableFeedbackKey::new(8, 0).unwrap()],
-                1
-            ),
+            PortableChunkPlan::from_demand(0, grid, [PortableFeedbackKey::new(8, 0).unwrap()], 1),
             None
         );
         // Owner zero is reserved as "unowned" by PortableTensorPage.
         assert_eq!(
-            PortableChunkPlan::from_demand(
-                0,
-                grid,
-                [PortableFeedbackKey::new(0, 0).unwrap()],
-                0
-            ),
+            PortableChunkPlan::from_demand(0, grid, [PortableFeedbackKey::new(0, 0).unwrap()], 0),
             None
         );
         // Empty demand is a valid, empty plan rather than an error.
@@ -4434,7 +4438,10 @@ mod tests {
         let location = PortablePageLocation::new(3, 1_048_575).unwrap();
         assert_eq!(location.page(), 3);
         assert_eq!(location.word(), 1_048_575);
-        assert_eq!(PortablePageLocation::from_packed(location.packed()), location);
+        assert_eq!(
+            PortablePageLocation::from_packed(location.packed()),
+            location
+        );
         // A word offset must not silently borrow bits from the page field.
         assert_eq!(
             PortablePageLocation::new(0, PortablePageLocation::MAX_WORD + 1),
@@ -4487,7 +4494,10 @@ mod tests {
             .collect::<Vec<_>>();
         for key in &keys {
             requests.insert(*key);
-            pages.insert(*key, PortablePageLocation::new(0, key.chunk_index()).unwrap());
+            pages.insert(
+                *key,
+                PortablePageLocation::new(0, key.chunk_index()).unwrap(),
+            );
         }
         // Identical occupancy pattern across both tables.
         let request_slots = requests
@@ -4557,7 +4567,10 @@ mod tests {
         for y in 0..5 {
             for x in 0..6 {
                 let located = channel.locate([x, y, 0]).unwrap();
-                assert!(!seen.contains(&located), "voxel ({x}, {y}) aliased {located:?}");
+                assert!(
+                    !seen.contains(&located),
+                    "voxel ({x}, {y}) aliased {located:?}"
+                );
                 seen.push(located);
             }
         }
@@ -4667,14 +4680,16 @@ mod tests {
             }
         }
         assert_eq!(residency.demanded(), &needed);
-        assert_eq!(residency.iterations(), 3, "two misses per pass over six chunks");
+        assert_eq!(
+            residency.iterations(),
+            3,
+            "two misses per pass over six chunks"
+        );
         for chunk_index in needed {
-            assert!(
-                residency
-                    .page_table()
-                    .lookup(PortableFeedbackKey::new(chunk_index, 2).unwrap())
-                    .is_some()
-            );
+            assert!(residency
+                .page_table()
+                .lookup(PortableFeedbackKey::new(chunk_index, 2).unwrap())
+                .is_some());
         }
     }
 
@@ -4699,12 +4714,10 @@ mod tests {
             PortableResidencyStep::ExceedsPortableBound { required_pages: 5 }
         );
         assert_eq!(residency.demanded(), &[0, 1, 2, 3]);
-        assert!(
-            residency
-                .page_table()
-                .lookup(PortableFeedbackKey::new(0, 0).unwrap())
-                .is_some()
-        );
+        assert!(residency
+            .page_table()
+            .lookup(PortableFeedbackKey::new(0, 0).unwrap())
+            .is_some());
     }
 
     #[test]
@@ -4752,8 +4765,14 @@ mod tests {
             PortableResidencyStep::Desynchronized { chunk_index: 1 }
         );
         // Planning-invalid demand stays a caller bug, distinct from every loop state.
-        assert_eq!(residency.absorb([PortableFeedbackKey::new(1, 3).unwrap()]), None);
-        assert_eq!(residency.absorb([PortableFeedbackKey::new(99, 0).unwrap()]), None);
+        assert_eq!(
+            residency.absorb([PortableFeedbackKey::new(1, 3).unwrap()]),
+            None
+        );
+        assert_eq!(
+            residency.absorb([PortableFeedbackKey::new(99, 0).unwrap()]),
+            None
+        );
         // No requests at all is completion, not a desync.
         assert_eq!(
             residency.absorb([]).unwrap(),
@@ -4808,8 +4827,14 @@ mod tests {
         // would see 4.0 and reject it.
         let blended = [[1.0, 1.0, 1.0], [1.0, 1.0, 4.0]];
         let diagonal = [[1.0, 0.0, 1.0]];
-        assert_eq!(select_portable_level(&blended, &diagonal, 3.0, 1.0), Some(1));
-        assert_eq!(select_portable_level(&blended, &diagonal, 2.0, 1.0), Some(0));
+        assert_eq!(
+            select_portable_level(&blended, &diagonal, 3.0, 1.0),
+            Some(1)
+        );
+        assert_eq!(
+            select_portable_level(&blended, &diagonal, 2.0, 1.0),
+            Some(0)
+        );
     }
 
     #[test]
@@ -4839,7 +4864,10 @@ mod tests {
             PortableRayInterval::new([0.0, 0.0, 0.0], [0.6, 0.0, 0.8], 0.0, 10.0).unwrap();
         let near = portable_pixel_footprint(first, diverging, 1.0).unwrap();
         let far = portable_pixel_footprint(first, diverging, 5.0).unwrap();
-        assert!(far > near, "a diverging pair must spread: {near} then {far}");
+        assert!(
+            far > near,
+            "a diverging pair must spread: {near} then {far}"
+        );
         // A distance outside the ray's admitted interval is not measurable.
         assert_eq!(portable_pixel_footprint(first, second, 11.0), None);
     }
@@ -4865,23 +4893,13 @@ mod tests {
         assert_eq!(resident.pages().len(), 1);
         // Everything else the static constructor validates still applies.
         assert!(
-            PortableDvrVolumeLevel::new_demand_resident(
-                [0, 4, 4],
-                minimum,
-                maximum,
-                short()
-            )
-            .is_none(),
+            PortableDvrVolumeLevel::new_demand_resident([0, 4, 4], minimum, maximum, short())
+                .is_none(),
             "a zero dimension is still rejected"
         );
         assert!(
-            PortableDvrVolumeLevel::new_demand_resident(
-                dimensions,
-                minimum,
-                minimum,
-                short()
-            )
-            .is_none(),
+            PortableDvrVolumeLevel::new_demand_resident(dimensions, minimum, minimum, short())
+                .is_none(),
             "an empty physical extent is still rejected"
         );
         assert!(
@@ -5007,11 +5025,9 @@ mod tests {
                 table.lookup(PortableFeedbackKey::new(chunk, second_tag).unwrap()),
                 "identical plans must resolve identically within their own page range"
             );
-            assert!(
-                table
-                    .lookup(PortableFeedbackKey::new(chunk, first_tag).unwrap())
-                    .is_some()
-            );
+            assert!(table
+                .lookup(PortableFeedbackKey::new(chunk, first_tag).unwrap())
+                .is_some());
         }
         // Re-inserting the same tag is a collision, not an update: it would make one channel read
         // the other's scalars.
@@ -5036,15 +5052,14 @@ mod tests {
             )
             .unwrap();
             let transfer =
-                PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [255, 255, 255, 26]])
-                    .unwrap();
+                PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [255, 255, 255, 26]]).unwrap();
             let scene = PortableDvrSceneFrameInput::new(
                 1,
                 1,
-                vec![PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
-                    level, transfer,
-                )])
-                .unwrap()],
+                vec![
+                    PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(level, transfer)])
+                        .unwrap(),
+                ],
                 // A single step that lands inside the box.
                 vec![PortableRayInterval::new([2.0, 2.0, 0.0], [0.0, 0.0, 1.0], 0.0, 1.0).unwrap()],
                 1.0,
@@ -5110,9 +5125,13 @@ mod tests {
         let begin = vec![1_u32, 0, 0];
         let logical = vec![5_u32, 1024, 512];
         let memory = vec![6_u32, 1024, 512];
-        let stream =
-            PortableRechunkStream::new(input.clone(), begin.clone(), logical.clone(), memory.clone())
-                .unwrap();
+        let stream = PortableRechunkStream::new(
+            input.clone(),
+            begin.clone(),
+            logical.clone(),
+            memory.clone(),
+        )
+        .unwrap();
         // The single-window layout cannot express this at all.
         assert!(
             PortableRechunkLayout::with_memory_dimensions(input, begin, logical, memory).is_none(),
@@ -5120,7 +5139,11 @@ mod tests {
         );
 
         let slice = 1024 * 512;
-        assert_eq!(stream.windows().len(), 3, "five rows at two rows per window");
+        assert_eq!(
+            stream.windows().len(),
+            3,
+            "five rows at two rows per window"
+        );
         for window in stream.windows() {
             assert!(window.layout().input_words() <= PortableTensorPage::MAX_WORDS);
             assert!(window.layout().output_words() <= PortableTensorPage::MAX_WORDS);
@@ -5137,7 +5160,10 @@ mod tests {
         // The split-axis padding row is the remainder, and the two account for the whole output.
         assert_eq!(expected_output, 5 * slice);
         assert_eq!(stream.padding_words(), slice);
-        assert_eq!(expected_output + stream.padding_words(), stream.output_words());
+        assert_eq!(
+            expected_output + stream.padding_words(),
+            stream.output_words()
+        );
         assert_eq!(stream.output_words(), 6 * slice);
     }
 
@@ -5145,13 +5171,9 @@ mod tests {
     #[test]
     fn portable_rechunk_stream_keeps_zero_padding_explicit_across_windows() {
         // Three logical rows into four memory rows, with fast-axis padding too.
-        let stream = PortableRechunkStream::new(
-            vec![5, 3, 3],
-            vec![1, 0, 0],
-            vec![3, 2, 2],
-            vec![4, 3, 3],
-        )
-        .unwrap();
+        let stream =
+            PortableRechunkStream::new(vec![5, 3, 3], vec![1, 0, 0], vec![3, 2, 2], vec![4, 3, 3])
+                .unwrap();
         let source = (1..=45_u32).collect::<Vec<_>>();
         let output = stream.rechunk_words(&source).unwrap();
         assert_eq!(output.len(), 4 * 3 * 3);
@@ -5199,7 +5221,10 @@ mod tests {
             None,
             "logical extent may not exceed its memory extent"
         );
-        assert_eq!(PortableRechunkStream::new(vec![], vec![], vec![], vec![]), None);
+        assert_eq!(
+            PortableRechunkStream::new(vec![], vec![], vec![], vec![]),
+            None
+        );
     }
 }
 
@@ -5334,8 +5359,7 @@ pub fn scene_dvr_dispatch(
         input.width,
         input.height,
         u32::try_from(scene.layers.len()).map_err(|_| "portable scene has too many layers")?,
-        u32::try_from(scene.channels.len())
-            .map_err(|_| "portable scene has too many channels")?,
+        u32::try_from(scene.channels.len()).map_err(|_| "portable scene has too many channels")?,
         scene.page_lengths[0],
         scene.page_lengths[1],
         scene.page_lengths[2],

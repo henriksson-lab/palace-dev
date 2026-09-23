@@ -231,8 +231,10 @@ pub fn portable_resample_affine_cpu<
     element_out_to_in: Matrix<D::Larger, f32>,
     border_handling: BorderHandling,
 ) -> Result<TensorOperator<D, StaticElementType<T>>, crate::Error> {
-    let out_to_in = portable_affine_from_palace_matrix::<D>(&element_out_to_in)
-        .ok_or_else(|| std::io::Error::other("portable affine resample requires an affine matrix"))?;
+    let out_to_in =
+        portable_affine_from_palace_matrix::<D>(&element_out_to_in).ok_or_else(|| {
+            std::io::Error::other("portable affine resample requires an affine matrix")
+        })?;
     let border = match border_handling {
         BorderHandling::Repeat => crate::gpu::PortableResampleBorder::Repeat,
         BorderHandling::Pad0 => crate::gpu::PortableResampleBorder::Pad0,
@@ -390,17 +392,23 @@ pub fn portable_resample_affine_dynamic<D: LargerDim>(
     match input.dtype().scalar {
         crate::dtypes::ScalarType::U16 if input.dtype().is_scalar() => {
             let typed: TensorOperator<D, StaticElementType<u16>> = input.try_into()?;
-            Ok(
-                portable_resample_affine_cpu(typed, output_size, element_out_to_in, border_handling)?
-                    .into(),
-            )
+            Ok(portable_resample_affine_cpu(
+                typed,
+                output_size,
+                element_out_to_in,
+                border_handling,
+            )?
+            .into())
         }
         crate::dtypes::ScalarType::U32 if input.dtype().is_scalar() => {
             let typed: TensorOperator<D, StaticElementType<u32>> = input.try_into()?;
-            Ok(
-                portable_resample_affine_cpu(typed, output_size, element_out_to_in, border_handling)?
-                    .into(),
-            )
+            Ok(portable_resample_affine_cpu(
+                typed,
+                output_size,
+                element_out_to_in,
+                border_handling,
+            )?
+            .into())
         }
         _ => Err(std::io::Error::other(
             "portable affine resample requires a scalar u16 or u32 tensor",
@@ -517,7 +525,8 @@ mod portable_tests {
     fn select_resample_transform_takes_the_portable_path_only_for_an_admitted_page() {
         use crate::operator::OpaqueOperator;
         let shift = Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
-        let output_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
+        let output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
 
         let small: TensorOperator<D2, DType> = TensorOperator::from_vec(
             Vector::<D2, GlobalCoordinate>::from([3, 5]),
@@ -525,10 +534,19 @@ mod portable_tests {
         )
         .unwrap()
         .into();
-        assert!(portable_resample_transform_admits(&small, &output_size, &shift, BorderHandling::Pad0));
-        let selected =
-            select_resample_transform(small.clone(), output_size.clone(), shift.clone(), BorderHandling::Pad0)
-                .unwrap();
+        assert!(portable_resample_transform_admits(
+            &small,
+            &output_size,
+            &shift,
+            BorderHandling::Pad0
+        ));
+        let selected = select_resample_transform(
+            small.clone(),
+            output_size.clone(),
+            shift.clone(),
+            BorderHandling::Pad0,
+        )
+        .unwrap();
         let portable = portable_resample_affine_dynamic(
             small.clone(),
             output_size.clone(),
@@ -536,7 +554,12 @@ mod portable_tests {
             BorderHandling::Pad0,
         )
         .unwrap();
-        let vulkan = resample_transform(small.clone(), output_size.clone(), shift.clone(), BorderHandling::Pad0);
+        let vulkan = resample_transform(
+            small.clone(),
+            output_size.clone(),
+            shift.clone(),
+            BorderHandling::Pad0,
+        );
         assert_eq!(selected.chunks.op_id(), portable.chunks.op_id());
         assert_ne!(selected.chunks.op_id(), vulkan.chunks.op_id());
         let typed: TensorOperator<D2, StaticElementType<u16>> = selected.try_into().unwrap();
@@ -554,26 +577,56 @@ mod portable_tests {
         )
         .unwrap()
         .into();
-        assert!(!portable_resample_transform_admits(&floats, &output_size, &shift, BorderHandling::Pad0));
-        let selected =
-            select_resample_transform(floats.clone(), output_size.clone(), shift.clone(), BorderHandling::Pad0)
-                .unwrap();
-        let vulkan = resample_transform(floats, output_size.clone(), shift.clone(), BorderHandling::Pad0);
+        assert!(!portable_resample_transform_admits(
+            &floats,
+            &output_size,
+            &shift,
+            BorderHandling::Pad0
+        ));
+        let selected = select_resample_transform(
+            floats.clone(),
+            output_size.clone(),
+            shift.clone(),
+            BorderHandling::Pad0,
+        )
+        .unwrap();
+        let vulkan = resample_transform(
+            floats,
+            output_size.clone(),
+            shift.clone(),
+            BorderHandling::Pad0,
+        );
         assert_eq!(selected.chunks.op_id(), vulkan.chunks.op_id());
         let typed: TensorOperator<D2, StaticElementType<f32>> = selected.try_into().unwrap();
         crate::test_util::compare_tensor(typed, vulkan.try_into().unwrap());
 
         // Beyond one page: keeps Vulkan. 1025 x 1024 words exceeds the 4 MiB page by one row.
-        let big_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([1025, 1024]));
-        let big: TensorOperator<D2, DType> =
-            TensorOperator::from_vec(Vector::<D2, GlobalCoordinate>::from([1025, 1024]), vec![7_u16; 1025 * 1024])
-                .unwrap()
-                .into();
-        assert!(!portable_resample_transform_admits(&big, &big_size, &shift, BorderHandling::Pad0));
-        let selected = select_resample_transform(big.clone(), big_size.clone(), shift.clone(), BorderHandling::Pad0).unwrap();
+        let big_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([1025, 1024]));
+        let big: TensorOperator<D2, DType> = TensorOperator::from_vec(
+            Vector::<D2, GlobalCoordinate>::from([1025, 1024]),
+            vec![7_u16; 1025 * 1024],
+        )
+        .unwrap()
+        .into();
+        assert!(!portable_resample_transform_admits(
+            &big,
+            &big_size,
+            &shift,
+            BorderHandling::Pad0
+        ));
+        let selected = select_resample_transform(
+            big.clone(),
+            big_size.clone(),
+            shift.clone(),
+            BorderHandling::Pad0,
+        )
+        .unwrap();
         assert_eq!(
             selected.chunks.op_id(),
-            resample_transform(big, big_size, shift, BorderHandling::Pad0).chunks.op_id()
+            resample_transform(big, big_size, shift, BorderHandling::Pad0)
+                .chunks
+                .op_id()
         );
     }
 
@@ -585,10 +638,12 @@ mod portable_tests {
     fn portable_affine_resample_oracle_matches_vulkan_resample_transform() {
         let input_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
         let values: Vec<u32> = (0..15).collect();
-        let input = TensorOperator::from_vec(Vector::<D2, GlobalCoordinate>::from([3, 5]), values.clone())
-            .unwrap();
+        let input =
+            TensorOperator::from_vec(Vector::<D2, GlobalCoordinate>::from([3, 5]), values.clone())
+                .unwrap();
 
-        let output_size = TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 3]));
+        let output_size =
+            TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([2, 3]));
         let rescale = resample_rescale_mat(input_size.clone(), output_size.clone());
         let oracle = crate::gpu::PortableAffineResampleLayout::new(
             vec![3, 5],
@@ -600,12 +655,8 @@ mod portable_tests {
         .resample_words(&values)
         .unwrap();
         assert_eq!(oracle, [0, 2, 4, 10, 12, 14]);
-        let vulkan = resample_transform(
-            input.clone(),
-            output_size,
-            rescale,
-            BorderHandling::Repeat,
-        );
+        let vulkan =
+            resample_transform(input.clone(), output_size, rescale, BorderHandling::Repeat);
         crate::test_util::compare_tensor_fn(vulkan, |actual| {
             for (value, expected) in actual.iter_mut().zip(&oracle) {
                 *value = *expected;
@@ -622,10 +673,7 @@ mod portable_tests {
         .unwrap()
         .resample_words(&values)
         .unwrap();
-        assert_eq!(
-            oracle,
-            [0, 0, 5, 6, 7, 0, 0, 10, 11, 12, 0, 0, 0, 0, 0]
-        );
+        assert_eq!(oracle, [0, 0, 5, 6, 7, 0, 0, 10, 11, 12, 0, 0, 0, 0, 0]);
         let vulkan = resample_transform(input, input_size, shift, BorderHandling::Pad0);
         crate::test_util::compare_tensor_fn(vulkan, |actual| {
             for (value, expected) in actual.iter_mut().zip(&oracle) {
@@ -647,23 +695,24 @@ mod portable_tests {
             TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
         output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([2, 3]);
         let shift = Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
-        let output = portable_resample_affine_cpu(
-            input,
-            output_size,
-            shift,
-            BorderHandling::Pad0,
-        )
-        .unwrap();
+        let output =
+            portable_resample_affine_cpu(input, output_size, shift, BorderHandling::Pad0).unwrap();
         crate::test_util::compare_tensor_fn(output, |actual| {
             let expected: [u16; 15] = [0, 0, 5, 6, 7, 0, 0, 10, 11, 12, 0, 0, 0, 0, 0];
             for (value, expected) in actual.iter_mut().zip(expected) {
                 *value = expected;
             }
         });
-        assert!(portable_affine_from_palace_matrix::<D2>(&Matrix::<D3, f32>::from_fn(
-            |row, column| if row == 0 && column == 1 { 0.5 } else { f32::from(u8::from(row == column)) }
-        ))
-        .is_none());
+        assert!(
+            portable_affine_from_palace_matrix::<D2>(&Matrix::<D3, f32>::from_fn(|row, column| {
+                if row == 0 && column == 1 {
+                    0.5
+                } else {
+                    f32::from(u8::from(row == column))
+                }
+            }))
+            .is_none()
+        );
     }
 
     #[test]

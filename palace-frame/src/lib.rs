@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+pub use palace_core::operators::raycaster::Shading;
+pub use palace_core::transfunc::TransFuncOperator;
 use palace_core::{
     array::{ImageMetaData, VolumeMetaData},
     data::{LocalVoxelPosition, Vector, VoxelPosition},
@@ -13,18 +15,13 @@ use palace_core::{
     jit::jit,
     operators::{
         self,
-        raycaster::{
-            entry_exit_points, raycast, CameraState, CompositingMode, RaycasterConfig,
-        },
+        raycaster::{entry_exit_points, raycast, CameraState, CompositingMode, RaycasterConfig},
         rechunk::{rechunk, ChunkSize},
         sliceviewer::{render_slice, slice_projection_mat, RenderConfig2D},
         tensor::LODVolumeOperator,
     },
     runtime::RunTime,
 };
-pub use palace_core::operators::raycaster::Shading;
-pub use palace_core::transfunc::TransFuncOperator;
-
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameSize {
@@ -123,7 +120,9 @@ impl CameraControls {
                     || !(0.99..=1.01).contains(&length_squared)
             })
             || self.focus_xyz.is_some_and(|focus| {
-                focus.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+                focus
+                    .iter()
+                    .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
             })
         {
             return Err(FrameError::InvalidCamera {
@@ -503,19 +502,25 @@ pub fn project_point_with_basis(
     frame_size: FrameSize,
     point: [f32; 3],
 ) -> Option<CameraProjection> {
-    if point.iter().any(|value| !value.is_finite()) { return None; }
+    if point.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
     let origin: Vector<D3, f32> = basis.origin.into();
     let forward: Vector<D3, f32> = basis.forward.into();
     let right: Vector<D3, f32> = basis.right.into();
     let up: Vector<D3, f32> = basis.up.into();
     let relative = Vector::<D3, f32>::from(point) - origin;
     let forward_distance: f32 = relative.dot(&forward);
-    if !forward_distance.is_finite() || forward_distance <= f32::EPSILON { return None; }
+    if !forward_distance.is_finite() || forward_distance <= f32::EPSILON {
+        return None;
+    }
     let aspect = frame_size.width as f32 / frame_size.height as f32;
     let horizontal = relative.dot(&right) / (forward_distance * aspect * basis.focal_scale);
     let vertical = relative.dot(&up) / (forward_distance * basis.focal_scale);
     let ray_distance = relative.length();
-    if !horizontal.is_finite() || !vertical.is_finite() || !ray_distance.is_finite() { return None; }
+    if !horizontal.is_finite() || !vertical.is_finite() || !ray_distance.is_finite() {
+        return None;
+    }
     Some(CameraProjection {
         pixel: [
             ((horizontal + 1.0) * 0.5 * frame_size.width as f32) - 0.5,
@@ -718,7 +723,9 @@ pub fn camera_ray_basis_for_geometry(
 ) -> Result<CameraRayBasis, FrameError> {
     camera_ray_basis_for_volume(
         volume_metadata_for_geometry(dimensions_zyx),
-        palace_core::array::VolumeEmbeddingData { spacing: spacing_zyx.into() },
+        palace_core::array::VolumeEmbeddingData {
+            spacing: spacing_zyx.into(),
+        },
         controls,
     )
 }
@@ -809,7 +816,11 @@ pub const MAX_PITCH_RADIANS: f32 = 89.0 * std::f32::consts::PI / 180.0;
 fn rotate_xyz(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     let [x, y, z, w] = quaternion;
     let cross = |a: [f32; 3], b: [f32; 3]| {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
     };
     let first = cross([x, y, z], vector);
     let second = cross([x, y, z], first);
@@ -830,11 +841,18 @@ fn camera_for_volume(
             physical_size[0] * focus_xyz[2],
             physical_size[1] * focus_xyz[1],
             physical_size[2] * focus_xyz[0],
-        ].into();
+        ]
+        .into();
     }
     if let Some(mut orientation) = controls.orientation {
-        let norm = orientation.iter().map(|component| component * component).sum::<f32>().sqrt();
-        orientation.iter_mut().for_each(|component| *component /= norm);
+        let norm = orientation
+            .iter()
+            .map(|component| component * component)
+            .sum::<f32>()
+            .sqrt();
+        orientation
+            .iter_mut()
+            .for_each(|component| *component /= norm);
         let distance = camera.trackball.eye.length();
         let eye = rotate_xyz(orientation, [0.0, 0.0, distance]);
         let up = rotate_xyz(orientation, [0.0, 1.0, 0.0]);
@@ -852,7 +870,8 @@ fn camera_for_volume(
         // near face follows the pointer.)
         let [dx, dy] = controls.orbit_delta;
         let yaw = dx as f32 * ORBIT_RADIANS_PER_PIXEL;
-        let pitch = (dy as f32 * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH_RADIANS, MAX_PITCH_RADIANS);
+        let pitch =
+            (dy as f32 * ORBIT_RADIANS_PER_PIXEL).clamp(-MAX_PITCH_RADIANS, MAX_PITCH_RADIANS);
         let distance = camera.trackball.eye.length();
         let (sin_yaw, cos_yaw) = yaw.sin_cos();
         let (sin_pitch, cos_pitch) = pitch.sin_cos();
@@ -996,18 +1015,34 @@ mod tests {
         let spacing = [2.0, 3.0, 4.0];
         let focus = [0.75, 0.25, 0.6]; // XYZ
         let controls = CameraControls {
-            orbit_delta: [0, 0], zoom: 1.0, focus_xyz: Some(focus),
+            orbit_delta: [0, 0],
+            zoom: 1.0,
+            focus_xyz: Some(focus),
             orientation: Some([0.0, -0.24740396, 0.0, 0.9689124]),
         };
         let basis = camera_ray_basis_for_geometry(dimensions, spacing, controls).unwrap();
         let target = [12.0, 15.0, 90.0]; // physical ZYX
         let from_eye: [f32; 3] = std::array::from_fn(|axis| target[axis] - basis.origin[axis]);
-        let distance = from_eye.iter().map(|value| value * value).sum::<f32>().sqrt();
+        let distance = from_eye
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
         for axis in 0..3 {
             assert!((from_eye[axis] / distance - basis.forward[axis]).abs() < 1e-5);
         }
-        assert!(CameraControls { focus_xyz: Some([1.01, 0.5, 0.5]), ..controls }.validate().is_err());
-        assert!(CameraControls { focus_xyz: Some([f32::NAN, 0.5, 0.5]), ..controls }.validate().is_err());
+        assert!(CameraControls {
+            focus_xyz: Some([1.01, 0.5, 0.5]),
+            ..controls
+        }
+        .validate()
+        .is_err());
+        assert!(CameraControls {
+            focus_xyz: Some([f32::NAN, 0.5, 0.5]),
+            ..controls
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -1134,8 +1169,7 @@ mod tests {
         let size = FrameSize::new(32, 24).unwrap();
         let controls = CameraControls::default();
         let rays = camera_rays_for_local_zarr(&root, size, controls).unwrap();
-        let attachments =
-            render_local_zarr_with_camera_attachments(&root, size, controls).unwrap();
+        let attachments = render_local_zarr_with_camera_attachments(&root, size, controls).unwrap();
         let depth = attachments.ray_distance().unwrap();
         let box_zyx = [32.0 * 0.29, 128.0 * 0.26, 128.0 * 0.26];
         let mut finite = 0_usize;
@@ -1253,8 +1287,7 @@ mod tests {
             },
         ] {
             for pixel in [[0, 0], [20, 12], [10, 6], [3, 11]] {
-                let opened =
-                    camera_ray_for_local_zarr(&root, frame_size, controls, pixel).unwrap();
+                let opened = camera_ray_for_local_zarr(&root, frame_size, controls, pixel).unwrap();
                 let derived =
                     camera_ray_for_geometry(dimensions, spacing, frame_size, controls, pixel)
                         .unwrap();
@@ -1269,16 +1302,14 @@ mod tests {
             }
         }
         // The pixel bound is still enforced without opening anything.
-        assert!(
-            camera_ray_for_geometry(
-                dimensions,
-                spacing,
-                frame_size,
-                CameraControls::default(),
-                [21, 0]
-            )
-            .is_err()
-        );
+        assert!(camera_ray_for_geometry(
+            dimensions,
+            spacing,
+            frame_size,
+            CameraControls::default(),
+            [21, 0]
+        )
+        .is_err());
     }
 
     /// Fitting the camera once per frame must not change a single ray.
@@ -1400,11 +1431,11 @@ mod tests {
             .ray_distance()
             .expect("the transport contract carries a paired distance surface");
         assert!(
-            depth.distances().iter().any(|distance| distance.is_finite()),
+            depth
+                .distances()
+                .iter()
+                .any(|distance| distance.is_finite()),
             "{painted} pixels were painted but every first-opacity distance is +infinity"
         );
     }
-
-
-
 }

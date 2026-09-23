@@ -956,7 +956,9 @@ mod tests {
             vec![(ray, vec![(1, 2.0, 1.0)]), (ray, vec![(0, 1.0, 1.0)])],
         )
         .unwrap();
-        let expected = transfer.render_dvr_input(cpu_input.clone(), 1.0 / 256.0).unwrap();
+        let expected = transfer
+            .render_dvr_input(cpu_input.clone(), 1.0 / 256.0)
+            .unwrap();
         let actual = WgpuOperatorRecorder::new(&device, &queue)
             .record_dvr_frame(&transfer, cpu_input, 1.0 / 256.0)
             .unwrap();
@@ -989,7 +991,9 @@ mod tests {
             vec![(ray, vec![(1, 2.0, 1.0)]), (ray, vec![(0, 1.0, 1.0)])],
         )
         .unwrap();
-        let expected = transfer.render_dvr_input(cpu_input.clone(), 1.0 / 256.0).unwrap();
+        let expected = transfer
+            .render_dvr_input(cpu_input.clone(), 1.0 / 256.0)
+            .unwrap();
         assert_eq!(expected.rgba[3], 255);
         let actual = WgpuOperatorRecorder::new(&device, &queue)
             .record_dvr_frame(&transfer, cpu_input, 1.0 / 256.0)
@@ -1183,7 +1187,8 @@ mod tests {
         let mut output_size =
             TensorMetaData::single_chunk(Vector::<D2, GlobalCoordinate>::from([3, 5]));
         output_size.chunk_size = Vector::<D2, LocalCoordinate>::from([2, 3]);
-        let shift = palace_core::data::Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
+        let shift =
+            palace_core::data::Matrix::from_translation(Vector::<D2, f32>::from([1.0, -2.0]));
         let output = palace_core::operators::resample::select_resample_transform(
             input,
             output_size,
@@ -1203,16 +1208,21 @@ mod tests {
                 async move {
                     let mut values = Vec::new();
                     for index in 0..output.metadata.num_chunks() {
-                        let pos = output.metadata.chunk_index(
-                            &Vector::<D2, ChunkCoordinate>::from([(index / 2) as u32, (index % 2) as u32]),
-                        );
+                        let pos =
+                            output
+                                .metadata
+                                .chunk_index(&Vector::<D2, ChunkCoordinate>::from([
+                                    (index / 2) as u32,
+                                    (index % 2) as u32,
+                                ]));
                         let info = output.metadata.chunk_info(pos);
                         let chunk = ctx.submit(output.chunks.request(pos)).await;
                         // Logical rows only; memory padding is checked by the kernel tests.
                         let width = info.mem_dimensions[1].raw as usize;
                         for row in 0..info.logical_dimensions[0].raw as usize {
                             values.extend_from_slice(
-                                &chunk[row * width..row * width + info.logical_dimensions[1].raw as usize],
+                                &chunk[row * width
+                                    ..row * width + info.logical_dimensions[1].raw as usize],
                             );
                         }
                     }
@@ -1447,8 +1457,14 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         for (border, expected_first_row) in [
-            (palace_core::gpu::PortableResampleBorder::Pad0, [0, 0, 0, 0, 0]),
-            (palace_core::gpu::PortableResampleBorder::Repeat, [10, 10, 10, 11, 12]),
+            (
+                palace_core::gpu::PortableResampleBorder::Pad0,
+                [0, 0, 0, 0, 0],
+            ),
+            (
+                palace_core::gpu::PortableResampleBorder::Repeat,
+                [10, 10, 10, 11, 12],
+            ),
         ] {
             let layout = palace_core::gpu::PortableAffineResampleLayout::with_output_chunk(
                 vec![3, 5],
@@ -1460,8 +1476,7 @@ mod tests {
                 vec![2, 5],
             )
             .unwrap();
-            let request =
-                PortableOperatorRequest::resample_affine_nd(951, 952, &layout).unwrap();
+            let request = PortableOperatorRequest::resample_affine_nd(951, 952, &layout).unwrap();
             let recorded = recorder.record(request, &input).unwrap();
             assert_eq!(recorded, layout.resample_words(&input).unwrap());
             let mut expected = expected_first_row.to_vec();
@@ -1539,14 +1554,13 @@ mod tests {
             .is_none(),
             "this fixture must exceed the single-window bound"
         );
-        let stream = palace_core::gpu::PortableRechunkStream::new(
-            input.clone(),
-            begin,
-            logical,
-            memory,
-        )
-        .unwrap();
-        assert!(stream.windows().len() > 1, "the fixture must actually split");
+        let stream =
+            palace_core::gpu::PortableRechunkStream::new(input.clone(), begin, logical, memory)
+                .unwrap();
+        assert!(
+            stream.windows().len() > 1,
+            "the fixture must actually split"
+        );
 
         let source = (0..(6 * 400 * 700) as u32)
             .map(|word| word.wrapping_mul(2_654_435_761))

@@ -7,11 +7,10 @@
 use std::sync::mpsc;
 
 use palace_core::gpu::{
-    PortableAnnotationCompositeInput, PortableDvrFrameInput, PortableDvrPageFrameInput,
-    PortableChunkedChannel, PortableDvrSceneFrameInput, PortableFeedbackInsert,
-    PortableFeedbackKey, PortablePageTable,
-    PortableFrameAttachments, PortableOperatorKind, PortableOperatorRecorder,
-    PortableOperatorRequest, PortableOrthogonalSliceLayout, PortableTensorPage,
+    PortableAnnotationCompositeInput, PortableChunkedChannel, PortableDvrFrameInput,
+    PortableDvrPageFrameInput, PortableDvrSceneFrameInput, PortableFeedbackInsert,
+    PortableFeedbackKey, PortableFrameAttachments, PortableOperatorKind, PortableOperatorRecorder,
+    PortableOperatorRequest, PortableOrthogonalSliceLayout, PortablePageTable, PortableTensorPage,
     PortableTransferFunction, WgpuPageResidency, WgpuSubmissionTracker,
 };
 
@@ -367,10 +366,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
         PortableFrameAttachments::new(
             input.frame().width,
             input.frame().height,
-            values
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect(),
+            values.iter().flat_map(|word| word.to_le_bytes()).collect(),
             input.frame().first_opacity_distance.clone(),
         )
         .ok_or_else(|| {
@@ -403,10 +399,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
         let output_bytes = u64::try_from(output_words.max(1) * 4)
             .map_err(|_| "portable page table output is too large".to_owned())?;
         let table_buffer = self.word_storage_buffer("page table", &table.words(), false)?;
-        let query_words = queries
-            .iter()
-            .map(|key| key.packed())
-            .collect::<Vec<_>>();
+        let query_words = queries.iter().map(|key| key.packed()).collect::<Vec<_>>();
         let query_buffer = self.word_storage_buffer("page table queries", &query_words, false)?;
         let output = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("page table lookup output"),
@@ -523,11 +516,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
             .ok_or_else(|| "portable request table probe count is invalid".to_owned())?;
         let key_count = u32::try_from(keys.len())
             .map_err(|_| "portable request table key count overflows u32".to_owned())?;
-        let table = self.word_storage_buffer(
-            "request table",
-            &vec![u32::MAX; capacity],
-            true,
-        )?;
+        let table = self.word_storage_buffer("request table", &vec![u32::MAX; capacity], true)?;
         let key_words = keys.iter().map(|key| key.packed()).collect::<Vec<_>>();
         let key_buffer = self.word_storage_buffer("request keys", &key_words, false)?;
         let outcome_bytes = u64::try_from(keys.len().max(1) * 4)
@@ -669,7 +658,8 @@ impl<'a> WgpuOperatorRecorder<'a> {
             .ok_or_else(|| "portable request table probe count is invalid".to_owned())?;
         let voxel_count = u32::try_from(voxels.len())
             .map_err(|_| "portable voxel query count overflows u32".to_owned())?;
-        let page_buffer = self.word_storage_buffer("resolve page table", &page_table.words(), false)?;
+        let page_buffer =
+            self.word_storage_buffer("resolve page table", &page_table.words(), false)?;
         let requests =
             self.word_storage_buffer("resolve requests", &vec![u32::MAX; request_capacity], true)?;
         let voxel_words = voxels.iter().flatten().copied().collect::<Vec<_>>();
@@ -1872,12 +1862,12 @@ pub use palace_core::gpu::{
 mod tests {
     use super::*;
     use palace_core::gpu::{
-        PortableChunkGrid, PortableChunkPlan, PortableChunkPlanOutcome, PortableDvrSceneChannel,
-        PortableChunkedSample, PortableDvrSceneLayer, PortableDvrVolumeLevel,
-        PortableDvrSceneGpuInput, PortableDvrSceneResidency, PortableFeedbackTable, PortablePageLocation, PortableRayInterval,
-        PortableResidencyLoop, PortableResidencyStep, PortablePageTableInsert,
-        PortableResidencyTag,
-        ProjectedAnnotationPrimitive, portable_pixel_footprint, select_portable_level,
+        portable_pixel_footprint, select_portable_level, PortableChunkGrid, PortableChunkPlan,
+        PortableChunkPlanOutcome, PortableChunkedSample, PortableDvrSceneChannel,
+        PortableDvrSceneGpuInput, PortableDvrSceneLayer, PortableDvrSceneResidency,
+        PortableDvrVolumeLevel, PortableFeedbackTable, PortablePageLocation,
+        PortablePageTableInsert, PortableRayInterval, PortableResidencyLoop, PortableResidencyStep,
+        PortableResidencyTag, ProjectedAnnotationPrimitive,
     };
 
     fn local_device() -> (wgpu::Device, wgpu::Queue) {
@@ -2008,7 +1998,9 @@ mod tests {
                 .unwrap();
             let missing = resolutions
                 .iter()
-                .filter(|resolution| matches!(resolution, PortableChunkedResolution::Missing { .. }))
+                .filter(|resolution| {
+                    matches!(resolution, PortableChunkedResolution::Missing { .. })
+                })
                 .count();
             let recorded = recorded_keys(&requests);
             if missing > 0 && recorded.len() < 6 {
@@ -2016,13 +2008,14 @@ mod tests {
             }
             let keys = recorded
                 .into_iter()
-                .map(|packed| {
-                    PortableFeedbackKey::new(packed & 0x00ff_ffff, packed >> 24).unwrap()
-                })
+                .map(|packed| PortableFeedbackKey::new(packed & 0x00ff_ffff, packed >> 24).unwrap())
                 .collect::<Vec<_>>();
             match residency.absorb(keys).unwrap() {
                 PortableResidencyStep::Complete => {
-                    assert_eq!(missing, 0, "completion must mean the pass reported no misses");
+                    assert_eq!(
+                        missing, 0,
+                        "completion must mean the pass reported no misses"
+                    );
                     break;
                 }
                 PortableResidencyStep::Planned => {}
@@ -2034,14 +2027,20 @@ mod tests {
             "the tiny request table must actually have dropped misses, or this proves nothing \
              about convergence under loss"
         );
-        assert!(passes > 2, "a single all-revealing pass would not exercise the loop");
+        assert!(
+            passes > 2,
+            "a single all-revealing pass would not exercise the loop"
+        );
         assert_eq!(residency.demanded(), &[0, 1, 2, 3, 4, 5]);
 
         // Every voxel must now resolve resident, and agree with the core oracle.
         let (resolutions, requests) = recorder
             .record_chunked_resolves(&channel, residency.page_table(), 16, 4, &voxels)
             .unwrap();
-        assert!(recorded_keys(&requests).is_empty(), "a converged frame requests nothing");
+        assert!(
+            recorded_keys(&requests).is_empty(),
+            "a converged frame requests nothing"
+        );
         for (index, voxel) in voxels.iter().enumerate() {
             let expected = match channel.resolve(residency.page_table(), *voxel) {
                 Some(PortableChunkedSample::Resident { page, word }) => {
@@ -2100,13 +2099,13 @@ mod tests {
             .map(|voxel| channel.resolve(&page_table, *voxel))
             .collect::<Vec<_>>();
         assert!(
-            expected.iter().any(|sample| matches!(
-                sample,
-                Some(PortableChunkedSample::Resident { .. })
-            )) && expected.iter().any(|sample| matches!(
-                sample,
-                Some(PortableChunkedSample::Missing(_))
-            )) && expected.iter().any(Option::is_none),
+            expected
+                .iter()
+                .any(|sample| matches!(sample, Some(PortableChunkedSample::Resident { .. })))
+                && expected
+                    .iter()
+                    .any(|sample| matches!(sample, Some(PortableChunkedSample::Missing(_))))
+                && expected.iter().any(Option::is_none),
             "the fixture must cover residency, misses and out-of-level voxels"
         );
         // Pin the clipped stride directly: voxel (5, 3, 0) is local (1, 3) of the x-clipped
@@ -2129,9 +2128,9 @@ mod tests {
                 Some(PortableChunkedSample::Resident { page, word }) => {
                     PortableChunkedResolution::Resident { page, word }
                 }
-                Some(PortableChunkedSample::Missing(key)) => PortableChunkedResolution::Missing {
-                    key: key.packed(),
-                },
+                Some(PortableChunkedSample::Missing(key)) => {
+                    PortableChunkedResolution::Missing { key: key.packed() }
+                }
             };
             assert_eq!(
                 actual[index], translated,
@@ -2238,7 +2237,10 @@ mod tests {
             .map(|index| PortableFeedbackKey::new(index, 7).unwrap())
             .collect::<Vec<_>>();
         let mut oracle = PortableFeedbackTable::new(capacity, max_probes).unwrap();
-        let oracle_outcomes = keys.iter().map(|key| oracle.insert(*key)).collect::<Vec<_>>();
+        let oracle_outcomes = keys
+            .iter()
+            .map(|key| oracle.insert(*key))
+            .collect::<Vec<_>>();
         assert!(
             oracle_outcomes.contains(&PortableFeedbackInsert::Dropped),
             "the fixture must overflow the host oracle too"
@@ -2332,7 +2334,8 @@ mod tests {
             .unwrap();
         for (index, key) in queries.iter().enumerate() {
             assert_eq!(
-                actual[index], expected[index],
+                actual[index],
+                expected[index],
                 "residency lookup diverged for chunk {} level {}",
                 key.chunk_index(),
                 key.level()
@@ -2434,7 +2437,10 @@ mod tests {
         ];
         let input = PortableAnnotationCompositeInput::new(frame.clone(), primitives).unwrap();
         let expected = input.composite_cpu().unwrap();
-        assert_ne!(expected.rgba, frame.rgba, "the fixture must cover some pixels");
+        assert_ne!(
+            expected.rgba, frame.rgba,
+            "the fixture must cover some pixels"
+        );
         assert_eq!(
             expected.first_opacity_distance, frame.first_opacity_distance,
             "the composite must not disturb the volume first-opacity surface"
@@ -2501,18 +2507,12 @@ mod tests {
         // The LUTs are shaped so a collision is *visible*, not merely present: each channel is
         // opaque only at the bin its own scalar selects and transparent at the other's. Reading a
         // neighbour's page therefore makes that channel vanish rather than render the same colour.
-        let red = PortableTransferFunction::new(
-            0.0,
-            4.0,
-            vec![[0; 4], [255, 0, 0, 128], [0; 4], [0; 4]],
-        )
-        .unwrap();
-        let green = PortableTransferFunction::new(
-            0.0,
-            4.0,
-            vec![[0; 4], [0; 4], [0; 4], [0, 255, 0, 255]],
-        )
-        .unwrap();
+        let red =
+            PortableTransferFunction::new(0.0, 4.0, vec![[0; 4], [255, 0, 0, 128], [0; 4], [0; 4]])
+                .unwrap();
+        let green =
+            PortableTransferFunction::new(0.0, 4.0, vec![[0; 4], [0; 4], [0; 4], [0, 255, 0, 255]])
+                .unwrap();
         // Co-registered single-voxel channels holding different scalars, so a collision would be
         // visible as the wrong colour rather than merely the wrong page.
         let level = |owner, value| {
@@ -2533,9 +2533,8 @@ mod tests {
             )
             .unwrap()
         };
-        let ray = || {
-            vec![PortableRayInterval::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 1.0, 2.0).unwrap()]
-        };
+        let ray =
+            || vec![PortableRayInterval::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 1.0, 2.0).unwrap()];
         let statically_paged = PortableDvrSceneFrameInput::new(
             1,
             1,
@@ -2625,24 +2624,25 @@ mod tests {
     fn demand_resident_scene_bootstraps_from_nothing_and_converges_to_the_static_render() {
         let opaque =
             PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [0, 0, 255, 255]]).unwrap();
-        let ray = || {
-            vec![PortableRayInterval::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, 6.0).unwrap()]
-        };
+        let ray =
+            || vec![PortableRayInterval::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, 6.0).unwrap()];
         // Four voxels along x, each its own chunk, so the planned page layout is the dense one.
         let statically_paged = PortableDvrSceneFrameInput::new(
             1,
             1,
-            vec![PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
-                PortableDvrVolumeLevel::new(
-                    [4, 1, 1],
-                    [0.0, 0.0, 0.0],
-                    [4.0, 1.0, 1.0],
-                    vec![PortableTensorPage::new(61, vec![1, 1, 1, 1]).unwrap()],
-                )
+            vec![
+                PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
+                    PortableDvrVolumeLevel::new(
+                        [4, 1, 1],
+                        [0.0, 0.0, 0.0],
+                        [4.0, 1.0, 1.0],
+                        vec![PortableTensorPage::new(61, vec![1, 1, 1, 1]).unwrap()],
+                    )
+                    .unwrap(),
+                    opaque.clone(),
+                )])
                 .unwrap(),
-                opaque.clone(),
-            )])
-            .unwrap()],
+            ],
             ray(),
             1.0 / 256.0,
             1.0 / 256.0,
@@ -2676,9 +2676,7 @@ mod tests {
             let pages = words
                 .into_iter()
                 .enumerate()
-                .map(|(index, words)| {
-                    PortableTensorPage::new(61 + index as u64, words).unwrap()
-                })
+                .map(|(index, words)| PortableTensorPage::new(61 + index as u64, words).unwrap())
                 .collect();
             let volume = PortableDvrVolumeLevel::new_demand_resident(
                 [4, 1, 1],
@@ -2704,12 +2702,7 @@ mod tests {
             )
             .unwrap();
             let (frame, _, requests) = recorder
-                .record_dvr_scene_frame_with_residency(
-                    &scene,
-                    Some(residency.page_table()),
-                    2,
-                    1,
-                )
+                .record_dvr_scene_frame_with_residency(&scene, Some(residency.page_table()), 2, 1)
                 .unwrap();
             if passes == 1 {
                 assert_eq!(
@@ -2722,9 +2715,7 @@ mod tests {
             }
             let keys = recorded_keys(&requests)
                 .into_iter()
-                .map(|packed| {
-                    PortableFeedbackKey::new(packed & 0x00ff_ffff, packed >> 24).unwrap()
-                })
+                .map(|packed| PortableFeedbackKey::new(packed & 0x00ff_ffff, packed >> 24).unwrap())
                 .collect::<Vec<_>>();
             match residency.absorb(keys).unwrap() {
                 PortableResidencyStep::Complete => break frame,
@@ -2732,7 +2723,10 @@ mod tests {
                 other => panic!("unexpected residency step {other:?}"),
             }
         };
-        assert!(bootstrapped_empty, "the first pass must have had nothing resident");
+        assert!(
+            bootstrapped_empty,
+            "the first pass must have had nothing resident"
+        );
         assert_eq!(
             rendered, expected,
             "the converged demand render must equal the statically paged render"
@@ -2770,7 +2764,10 @@ mod tests {
         let footprint = portable_pixel_footprint(first, neighbour, 1.0).unwrap();
         assert_eq!(footprint, 1.0);
         let level = select_portable_level(&spacings, &[first.direction()], footprint, 1.0).unwrap();
-        assert_eq!(level, 0, "a one-unit footprint must reject the two-unit level");
+        assert_eq!(
+            level, 0,
+            "a one-unit footprint must reject the two-unit level"
+        );
 
         let opaque =
             PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [0, 0, 255, 255]]).unwrap();
@@ -2789,11 +2786,13 @@ mod tests {
         let statically_paged = PortableDvrSceneFrameInput::new(
             1,
             1,
-            vec![PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
-                volume(),
-                opaque.clone(),
-            )])
-            .unwrap()],
+            vec![
+                PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
+                    volume(),
+                    opaque.clone(),
+                )])
+                .unwrap(),
+            ],
             rays(),
             1.0 / 256.0,
             1.0 / 256.0,
@@ -2829,18 +2828,11 @@ mod tests {
             passes += 1;
             assert!(passes < 8, "the scene demand loop failed to converge");
             let (frame, _, requests) = recorder
-                .record_dvr_scene_frame_with_residency(
-                    &demand,
-                    Some(residency.page_table()),
-                    16,
-                    4,
-                )
+                .record_dvr_scene_frame_with_residency(&demand, Some(residency.page_table()), 16, 4)
                 .unwrap();
             let keys = recorded_keys(&requests)
                 .into_iter()
-                .map(|packed| {
-                    PortableFeedbackKey::new(packed & 0x00ff_ffff, packed >> 24).unwrap()
-                })
+                .map(|packed| PortableFeedbackKey::new(packed & 0x00ff_ffff, packed >> 24).unwrap())
                 .collect::<Vec<_>>();
             match residency.absorb(keys).unwrap() {
                 PortableResidencyStep::Complete => break frame,
@@ -2848,7 +2840,10 @@ mod tests {
                 other => panic!("unexpected residency step {other:?}"),
             }
         };
-        assert!(passes > 1, "the first pass must have discovered chunks to plan");
+        assert!(
+            passes > 1,
+            "the first pass must have discovered chunks to plan"
+        );
         assert_eq!(residency.demanded(), &[0, 1]);
         assert_eq!(
             rendered, expected,
@@ -2874,17 +2869,18 @@ mod tests {
             )
             .unwrap()
         };
-        let ray = || {
-            vec![PortableRayInterval::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 1.0, 2.0).unwrap()]
-        };
+        let ray =
+            || vec![PortableRayInterval::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 1.0, 2.0).unwrap()];
         let statically_paged = PortableDvrSceneFrameInput::new(
             1,
             1,
-            vec![PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
-                level(),
-                opaque.clone(),
-            )])
-            .unwrap()],
+            vec![
+                PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
+                    level(),
+                    opaque.clone(),
+                )])
+                .unwrap(),
+            ],
             ray(),
             1.0 / 256.0,
             1.0 / 256.0,
@@ -2965,14 +2961,15 @@ mod tests {
             vec![PortableTensorPage::new(21, vec![1]).unwrap()],
         )
         .unwrap();
-        let opaque = PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [0, 0, 255, 255]]).unwrap();
+        let opaque =
+            PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [0, 0, 255, 255]]).unwrap();
         let scene = PortableDvrSceneFrameInput::new(
             2,
             1,
-            vec![PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
-                volume, opaque,
-            )])
-            .unwrap()],
+            vec![
+                PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(volume, opaque)])
+                    .unwrap(),
+            ],
             vec![
                 // Hits the unit cube between z = 0 and z = 1.
                 PortableRayInterval::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 1.0, 2.0).unwrap(),
