@@ -449,6 +449,24 @@ pub struct PortableDvrSceneChannel {
     volume: PortableDvrVolumeLevel,
     transfer: PortableTransferFunction,
     residency: Option<PortableDvrSceneResidency>,
+    scalar_encoding: PortableScalarEncoding,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PortableScalarEncoding {
+    #[default]
+    Unsigned = 0,
+    Float32 = 1,
+}
+
+impl PortableScalarEncoding {
+    pub fn decode(self, word: u32) -> f32 {
+        match self {
+            Self::Unsigned => word as f32,
+            Self::Float32 => f32::from_bits(word),
+        }
+    }
 }
 
 /// Marks one scene channel as demand-resident rather than statically paged.
@@ -489,6 +507,7 @@ impl PortableDvrSceneChannel {
             volume,
             transfer,
             residency: None,
+            scalar_encoding: PortableScalarEncoding::Unsigned,
         }
     }
 
@@ -502,7 +521,13 @@ impl PortableDvrSceneChannel {
             volume,
             transfer,
             residency: Some(residency),
+            scalar_encoding: PortableScalarEncoding::Unsigned,
         }
+    }
+
+    pub fn with_scalar_encoding(mut self, scalar_encoding: PortableScalarEncoding) -> Self {
+        self.scalar_encoding = scalar_encoding;
+        self
     }
 
     pub const fn residency(&self) -> Option<PortableDvrSceneResidency> {
@@ -668,7 +693,9 @@ impl PortableDvrSceneFrameInput {
                             let Some(value) = channel.volume.sample_at_physical(point) else {
                                 continue;
                             };
-                            let classified = channel.transfer.classify(value as f32);
+                            let classified = channel
+                                .transfer
+                                .classify(channel.scalar_encoding.decode(value));
                             let alpha = 1.0
                                 - (1.0 - f32::from(classified[3]) / 255.0)
                                     .powf(self.step_size / self.opacity_reference);
@@ -770,7 +797,7 @@ impl PortableDvrSceneFrameInput {
                     counts[0],
                     counts[1],
                     counts[2],
-                    0,
+                    channel.scalar_encoding as u32,
                 ]);
             }
             layers.push([offset, u32::try_from(layer.channels().len()).ok()?]);
@@ -5551,7 +5578,7 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
           } else {
             scalar=channel_scalar(scene_word(base+3u),scene_word(base+4u),linear);
           }
-          let value=f32(scalar);
+          let value=select(f32(scalar),bitcast<f32>(scalar),scene_word(base+23u)==1u);
           let lut_offset=scene_word(base+11u); let lut_count=scene_word(base+12u);
           let lo=bitcast<f32>(scene_word(base+13u)); let hi=bitcast<f32>(scene_word(base+14u));
           let normalized=max(0.0,(value-lo)/(hi-lo));
