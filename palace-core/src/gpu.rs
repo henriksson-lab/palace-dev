@@ -450,6 +450,19 @@ pub struct PortableDvrSceneChannel {
     transfer: PortableTransferFunction,
     residency: Option<PortableDvrSceneResidency>,
     scalar_encoding: PortableScalarEncoding,
+    render_mode: PortableDvrChannelMode,
+    isosurface_value: f32,
+    /// Inverse proper instance placement, mapping scene physical points into
+    /// the volume's authored physical box. Source pages remain unchanged.
+    scene_to_source: [[f32; 4]; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PortableDvrChannelMode {
+    #[default]
+    Volume = 0,
+    Isosurface = 1,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -508,6 +521,9 @@ impl PortableDvrSceneChannel {
             transfer,
             residency: None,
             scalar_encoding: PortableScalarEncoding::Unsigned,
+            render_mode: PortableDvrChannelMode::Volume,
+            isosurface_value: 0.0,
+            scene_to_source: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
         }
     }
 
@@ -522,11 +538,69 @@ impl PortableDvrSceneChannel {
             transfer,
             residency: Some(residency),
             scalar_encoding: PortableScalarEncoding::Unsigned,
+            render_mode: PortableDvrChannelMode::Volume,
+            isosurface_value: 0.0,
+            scene_to_source: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
         }
+    }
+
+    /// Attach inverse rigid physical placement without copying or resampling voxels.
+    /// This is deliberately proper/rigid; it is not an unchecked affine shader matrix.
+    pub fn with_scene_to_source(mut self, rows: [[f32; 4]; 3]) -> Option<Self> {
+        if rows.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                let dot = (0..3).map(|d| rows[i][d] * rows[j][d]).sum::<f32>();
+                if (dot - if i == j { 1. } else { 0. }).abs() > 2e-4 {
+                    return None;
+                }
+            }
+        }
+        let determinant = rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
+            - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
+            + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0]);
+        if (determinant - 1.).abs() > 2e-4 {
+            return None;
+        }
+        self.scene_to_source = rows;
+        Some(self)
+    }
+
+    pub fn source_point(&self, point: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| {
+            self.scene_to_source[i][3]
+                + (0..3)
+                    .map(|d| self.scene_to_source[i][d] * point[d])
+                    .sum::<f32>()
+        })
+    }
+
+    pub fn source_gradient_to_scene(&self, gradient: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| {
+            (0..3)
+                .map(|d| self.scene_to_source[d][i] * gradient[d])
+                .sum()
+        })
+    }
+
+    pub fn sample_at_scene(&self, point: [f32; 3]) -> Option<u32> {
+        self.volume.sample_at_physical(self.source_point(point))
     }
 
     pub fn with_scalar_encoding(mut self, scalar_encoding: PortableScalarEncoding) -> Self {
         self.scalar_encoding = scalar_encoding;
+        self
+    }
+
+    pub fn with_render_mode(
+        mut self,
+        render_mode: PortableDvrChannelMode,
+        isosurface_value: f32,
+    ) -> Self {
+        self.render_mode = render_mode;
+        self.isosurface_value = isosurface_value;
         self
     }
 
@@ -574,6 +648,17 @@ pub struct PortableDvrSceneFrameInput {
     rays: Vec<PortableRayInterval>,
     step_size: f32,
     opacity_reference: f32,
+    surface_events: Vec<Option<PortableSurfaceEvent>>,
+}
+
+/// One screen-projected surface crossing inserted into a volume ray.  Keeping this as a ray
+/// event lets the volume accumulated before the surface attenuate it, while samples behind the
+/// surface remain behind it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortableSurfaceEvent {
+    pub distance: f32,
+    pub color_srgb: [u8; 3],
+    pub opacity: f32,
 }
 
 /// Static-buffer representation of an admitted scene DVR frame. Channel records are
@@ -600,7 +685,7 @@ impl PortableDvrSceneGpuInput {
     /// Words per channel record. The residency descriptor lives inside this record rather than in
     /// a buffer of its own: the scene pass already uses eight storage bindings and the measured
     /// Chromium floor is ten per stage, which the page table and request buffer consume exactly.
-    pub const CHANNEL_WORDS: usize = 24;
+    pub const CHANNEL_WORDS: usize = 39;
 
     /// Record word holding the residency mode: zero for a statically paged channel, one for a
     /// demand-resident channel.
@@ -653,6 +738,24 @@ impl PortableDvrSceneFrameInput {
             rays,
             step_size,
             opacity_reference,
+            surface_events: vec![None; pixels],
+        })
+    }
+
+    pub fn with_surface_events(
+        mut self,
+        surface_events: Vec<Option<PortableSurfaceEvent>>,
+    ) -> Option<Self> {
+        (surface_events.len() == self.rays.len()
+            && surface_events.iter().flatten().all(|event| {
+                event.distance.is_finite()
+                    && event.distance >= 0.0
+                    && event.opacity.is_finite()
+                    && (0.0..=1.0).contains(&event.opacity)
+            }))
+        .then(|| {
+            self.surface_events = surface_events;
+            self
         })
     }
 
@@ -676,33 +779,124 @@ impl PortableDvrSceneFrameInput {
         let pixels = self
             .rays
             .iter()
-            .map(|ray| {
+            .enumerate()
+            .map(|(pixel, ray)| {
                 let mut colour = [0.0_f32; 4];
                 let mut first = f32::INFINITY;
+                let surface = self.surface_events[pixel];
+                let mut surface_done = false;
+                let composite_surface = |colour: &mut [f32; 4], event: PortableSurfaceEvent| {
+                    let remaining = 1.0 - colour[3];
+                    for (component, value) in event.color_srgb.into_iter().enumerate() {
+                        colour[component] += remaining * event.opacity * f32::from(value) / 255.0;
+                    }
+                    colour[3] += remaining * event.opacity;
+                };
                 let steps = ((ray.far() - ray.near()) / self.step_size).ceil() as usize;
+                let mut previous_values =
+                    vec![None; self.layers.iter().map(|layer| layer.channels.len()).sum()];
                 for step in 0..steps {
                     let distance = ray.near() + (step as f32 + 0.5) * self.step_size;
                     if distance >= ray.far() {
                         break;
                     }
+                    if !surface_done
+                        && surface.is_some_and(|event| {
+                            event.distance >= ray.near() && event.distance <= distance
+                        })
+                    {
+                        let event = surface.unwrap();
+                        composite_surface(&mut colour, event);
+                        if first == f32::INFINITY && event.opacity > 0.0 {
+                            first = event.distance;
+                        }
+                        surface_done = true;
+                    }
                     let point = ray.point_at(distance)?;
                     let mut sample = [0.0_f32; 4];
+                    let mut channel_ordinal = 0_usize;
                     for layer in &self.layers {
                         let mut layer_sample = [0.0_f32; 4];
                         for channel in &layer.channels {
-                            let Some(value) = channel.volume.sample_at_physical(point) else {
+                            let ordinal = channel_ordinal;
+                            channel_ordinal += 1;
+                            let Some(word) = channel.sample_at_scene(point) else {
+                                previous_values[ordinal] = None;
                                 continue;
                             };
-                            let classified = channel
-                                .transfer
-                                .classify(channel.scalar_encoding.decode(value));
-                            let alpha = 1.0
-                                - (1.0 - f32::from(classified[3]) / 255.0)
-                                    .powf(self.step_size / self.opacity_reference);
+                            let value = channel.scalar_encoding.decode(word);
+                            let classified = channel.transfer.classify(value);
+                            let (alpha, shade) = match channel.render_mode {
+                                PortableDvrChannelMode::Volume => (
+                                    1.0 - (1.0 - f32::from(classified[3]) / 255.0)
+                                        .powf(self.step_size / self.opacity_reference),
+                                    1.0,
+                                ),
+                                PortableDvrChannelMode::Isosurface => {
+                                    let previous = previous_values[ordinal].unwrap_or(0.0);
+                                    previous_values[ordinal] = Some(value);
+                                    let iso = channel.isosurface_value;
+                                    if !((previous < iso && value >= iso)
+                                        || (previous >= iso && value < iso))
+                                    {
+                                        continue;
+                                    }
+                                    let dimensions = channel.volume.dimensions_xyz();
+                                    let minimum = channel.volume.minimum();
+                                    let maximum = channel.volume.maximum();
+                                    let spacing: [f32; 3] = std::array::from_fn(|axis| {
+                                        (maximum[axis] - minimum[axis]) / dimensions[axis] as f32
+                                    });
+                                    let source_point = channel.source_point(point);
+                                    let gradient: [f32; 3] = std::array::from_fn(|axis| {
+                                        let mut before = source_point;
+                                        let mut after = source_point;
+                                        before[axis] -= spacing[axis];
+                                        after[axis] += spacing[axis];
+                                        let before = channel
+                                            .volume
+                                            .sample_at_physical(before)
+                                            .map(|word| channel.scalar_encoding.decode(word))
+                                            .unwrap_or(value);
+                                        let after = channel
+                                            .volume
+                                            .sample_at_physical(after)
+                                            .map(|word| channel.scalar_encoding.decode(word))
+                                            .unwrap_or(value);
+                                        (after - before) / (2.0 * spacing[axis])
+                                    });
+                                    let gradient = channel.source_gradient_to_scene(gradient);
+                                    let length = gradient
+                                        .iter()
+                                        .map(|value| value * value)
+                                        .sum::<f32>()
+                                        .sqrt();
+                                    let facing = if length > 0.0 {
+                                        gradient
+                                            .iter()
+                                            .zip(ray.direction())
+                                            .map(|(normal, direction)| normal / length * -direction)
+                                            .sum::<f32>()
+                                            .abs()
+                                            .min(1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    let opacity = channel
+                                        .transfer()
+                                        .entries()
+                                        .iter()
+                                        .map(|entry| entry[3])
+                                        .max()
+                                        .unwrap_or(0);
+                                    (f32::from(opacity) / 255.0, 0.22 + 0.78 * facing)
+                                }
+                            };
                             let remaining = 1.0 - layer_sample[3];
                             for component in 0..3 {
                                 layer_sample[component] +=
-                                    remaining * alpha * f32::from(classified[component]) / 255.0;
+                                    remaining * alpha * shade * f32::from(classified[component])
+                                        / 255.0;
                             }
                             layer_sample[3] += remaining * alpha;
                         }
@@ -723,6 +917,16 @@ impl PortableDvrSceneFrameInput {
                     if colour[3] >= 0.95 {
                         colour[3] = 1.0;
                         break;
+                    }
+                }
+                if !surface_done {
+                    if let Some(event) = surface
+                        .filter(|event| event.distance >= ray.near() && event.distance < ray.far())
+                    {
+                        composite_surface(&mut colour, event);
+                        if first == f32::INFINITY && event.opacity > 0.0 {
+                            first = event.distance;
+                        }
                     }
                 }
                 Some((colour.map(|component| (component * 255.0) as u8), first))
@@ -798,11 +1002,45 @@ impl PortableDvrSceneFrameInput {
                     counts[1],
                     counts[2],
                     channel.scalar_encoding as u32,
+                    channel.render_mode as u32,
+                    channel.isosurface_value.to_bits(),
+                    channel
+                        .transfer()
+                        .entries()
+                        .iter()
+                        .map(|entry| entry[3])
+                        .max()
+                        .unwrap_or(0)
+                        .into(),
+                    channel.scene_to_source[0][0].to_bits(),
+                    channel.scene_to_source[0][1].to_bits(),
+                    channel.scene_to_source[0][2].to_bits(),
+                    channel.scene_to_source[0][3].to_bits(),
+                    channel.scene_to_source[1][0].to_bits(),
+                    channel.scene_to_source[1][1].to_bits(),
+                    channel.scene_to_source[1][2].to_bits(),
+                    channel.scene_to_source[1][3].to_bits(),
+                    channel.scene_to_source[2][0].to_bits(),
+                    channel.scene_to_source[2][1].to_bits(),
+                    channel.scene_to_source[2][2].to_bits(),
+                    channel.scene_to_source[2][3].to_bits(),
                 ]);
             }
             layers.push([offset, u32::try_from(layer.channels().len()).ok()?]);
         }
-        let rays = self.rays.iter().flat_map(|ray| ray.words()).collect();
+        let mut rays: Vec<u32> = self.rays.iter().flat_map(|ray| ray.words()).collect();
+        rays.extend(self.surface_events.iter().flat_map(|event| match event {
+            Some(event) => [
+                event.distance.to_bits(),
+                u32::from_be_bytes([
+                    ((1.0 - event.opacity) * 255.0).round() as u8,
+                    event.color_srgb[0],
+                    event.color_srgb[1],
+                    event.color_srgb[2],
+                ]),
+            ],
+            None => [f32::INFINITY.to_bits(), 0xff00_0000],
+        }));
         (pages.len() <= PortableDvrPageFrameInput::MAX_PAGES).then_some(PortableDvrSceneGpuInput {
             pages,
             page_lengths,
@@ -2635,6 +2873,7 @@ pub struct ProjectedAnnotationPrimitive {
     kind: ProjectedPrimitiveKind,
     annotation_id: u32,
     color_srgb: [u8; 3],
+    transparency: u8,
     radius: f32,
     vertices: [[f32; 3]; 3],
 }
@@ -2705,11 +2944,23 @@ impl ProjectedAnnotationPrimitive {
             kind,
             annotation_id,
             color_srgb,
+            transparency: 0,
             radius,
             vertices,
         })
     }
 
+    /// Opacity is quantized to the shared eight-bit annotation wire encoding.
+    pub fn with_opacity(mut self, opacity: f32) -> Option<Self> {
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return None;
+        }
+        self.transparency = ((1.0 - opacity) * 255.0).round() as u8;
+        Some(self)
+    }
+    pub fn opacity(self) -> f32 {
+        f32::from(255 - self.transparency) / 255.0
+    }
     pub const fn annotation_id(self) -> u32 {
         self.annotation_id
     }
@@ -2737,7 +2988,7 @@ impl ProjectedAnnotationPrimitive {
             self.kind as u32,
             self.annotation_id,
             u32::from_be_bytes([
-                0,
+                self.transparency,
                 self.color_srgb[0],
                 self.color_srgb[1],
                 self.color_srgb[2],
@@ -2857,6 +3108,7 @@ pub struct PortableAnnotationCompositeGpuInput {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AnnotationCoverage {
     distance: f32,
+    opacity: f32,
     color_srgb: [u8; 3],
 }
 
@@ -2885,7 +3137,7 @@ impl PortableAnnotationCompositeInput {
     /// For each pixel, a primitive contributes when it covers the integer pixel coordinate and
     /// its interpolated physical ray distance is at or in front of the frame's first-opacity
     /// distance. Among contributors the **nearest** distance wins, with declaration order
-    /// breaking an exact tie; the winner replaces the pixel with its opaque colour. Nearest-wins
+    /// breaking an exact tie; the winner alpha-blends over the volume. Nearest-wins
     /// is what a depth-buffered rasterizer of opaque primitives produces, and it is the point of
     /// owning this pass — the viewer's older pass let the last primitive in the packet win
     /// regardless of depth.
@@ -2911,12 +3163,18 @@ impl PortableAnnotationCompositeInput {
                 }
                 if let Some(winner) = winner {
                     let bytes = rgba.get_mut(pixel * 4..pixel * 4 + 4)?;
-                    bytes.copy_from_slice(&[
-                        winner.color_srgb[0],
-                        winner.color_srgb[1],
-                        winner.color_srgb[2],
-                        255,
-                    ]);
+                    let alpha = winner.opacity;
+                    // Attachments use straight sRGB RGBA. Preserve volume depth and blend
+                    // the nearest visible annotation over the existing volume color.
+                    let dst_alpha = f32::from(bytes[3]) / 255.0;
+                    let out_alpha = alpha + dst_alpha * (1.0 - alpha);
+                    for i in 0..3 {
+                        bytes[i] = ((f32::from(winner.color_srgb[i]) * alpha
+                            + f32::from(bytes[i]) * dst_alpha * (1.0 - alpha))
+                            / out_alpha)
+                            .round() as u8;
+                    }
+                    bytes[3] = (out_alpha * 255.0).round() as u8;
                 }
             }
         }
@@ -2935,12 +3193,17 @@ impl PortableAnnotationCompositeInput {
         primitive: ProjectedAnnotationPrimitive,
         pixel: [f32; 2],
     ) -> Option<AnnotationCoverage> {
+        let opacity = primitive.opacity();
+        if opacity <= 0.0 {
+            return None;
+        }
         let color_srgb = primitive.color_srgb();
         let radius = primitive.radius();
         let [a, b, c] = primitive.vertices();
         let hit = |distance: f32| {
             Some(AnnotationCoverage {
                 distance,
+                opacity,
                 color_srgb,
             })
         };
@@ -3009,6 +3272,108 @@ impl PortableAnnotationCompositeInput {
                     .collect(),
             }
         })
+    }
+}
+
+/// Rasterize the nearest triangle at every pixel into events suitable for insertion into the
+/// volume ray march. Points and segments remain ordinary screen overlays.
+pub fn projected_triangle_surface_events(
+    width: u32,
+    height: u32,
+    primitives: &[ProjectedAnnotationPrimitive],
+) -> Option<Vec<Option<PortableSurfaceEvent>>> {
+    let pixels = usize::try_from(width).ok()?.checked_mul(height as usize)?;
+    let mut events: Vec<Option<PortableSurfaceEvent>> = vec![None; pixels];
+    if width == 0 || height == 0 || primitives.is_empty() {
+        return Some(events);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(height as usize);
+        let rows_per_worker = (height as usize).div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (worker, rows) in events
+                .chunks_mut(rows_per_worker * width as usize)
+                .enumerate()
+            {
+                let row_start = worker * rows_per_worker;
+                scope.spawn(move || {
+                    raster_triangle_surface_rows(rows, row_start, width as usize, primitives)
+                });
+            }
+        });
+        return Some(events);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        raster_triangle_surface_rows(&mut events, 0, width as usize, primitives);
+        Some(events)
+    }
+}
+
+fn raster_triangle_surface_rows(
+    events: &mut [Option<PortableSurfaceEvent>],
+    row_start: usize,
+    width: usize,
+    primitives: &[ProjectedAnnotationPrimitive],
+) {
+    let row_end = row_start + events.len() / width;
+    for primitive in primitives
+        .iter()
+        .copied()
+        .filter(|primitive| primitive.kind() == ProjectedPrimitiveKind::Triangle)
+    {
+        let vertices = primitive.vertices();
+        let x0 = vertices
+            .iter()
+            .map(|vertex| vertex[0])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(0.0) as usize;
+        let y0 = (vertices
+            .iter()
+            .map(|vertex| vertex[1])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(0.0) as usize)
+            .max(row_start);
+        let x1 = (vertices
+            .iter()
+            .map(|vertex| vertex[0])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil() as i64
+            + 1)
+        .clamp(0, width as i64) as usize;
+        let y1 = (vertices
+            .iter()
+            .map(|vertex| vertex[1])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil() as i64
+            + 1)
+        .clamp(row_start as i64, row_end as i64) as usize;
+        for y in y0.min(y1)..y1 {
+            for x in x0.min(x1)..x1 {
+                let at = (y - row_start) * width + x;
+                let Some(coverage) =
+                    PortableAnnotationCompositeInput::coverage(primitive, [x as f32, y as f32])
+                else {
+                    continue;
+                };
+                if coverage.opacity <= 0.0
+                    || events[at].is_some_and(|event| event.distance <= coverage.distance)
+                {
+                    continue;
+                }
+                events[at] = Some(PortableSurfaceEvent {
+                    distance: coverage.distance,
+                    color_srgb: coverage.color_srgb,
+                    opacity: coverage.opacity,
+                });
+            }
+        }
     }
 }
 
@@ -4063,6 +4428,50 @@ mod tests {
     }
 
     #[test]
+    fn portable_scene_rigid_sampling_preserves_pages_and_rotates_gradients() {
+        let page = PortableTensorPage::new(145, vec![0, 1]).unwrap();
+        let volume =
+            PortableDvrVolumeLevel::new([2, 1, 1], [-0.5; 3], [1.5, 0.5, 0.5], vec![page]).unwrap();
+        let transfer =
+            PortableTransferFunction::new(0., 1., vec![[0; 4], [255, 0, 0, 255]]).unwrap();
+        let rows = [[0., 1., 0., -20.], [-1., 0., 0., 10.], [0., 0., 1., -30.]];
+        let channel = PortableDvrSceneChannel::new(volume, transfer)
+            .with_scene_to_source(rows)
+            .unwrap();
+        assert_eq!(channel.sample_at_scene([10., 21., 30.]), Some(1));
+        assert_eq!(channel.sample_at_scene([10., 20., 30.]), Some(0));
+        assert_eq!(channel.sample_at_scene([10., 22., 30.]), None);
+        assert_eq!(channel.source_gradient_to_scene([1., 0., 0.]), [0., 1., 0.]);
+        let frame = PortableDvrSceneFrameInput::new(
+            1,
+            1,
+            vec![PortableDvrSceneLayer::new(vec![channel.clone()]).unwrap()],
+            vec![PortableRayInterval::new([10., 21., 28.], [0., 0., 1.], 0., 4.).unwrap()],
+            0.1,
+            0.1,
+        )
+        .unwrap();
+        assert_eq!(frame.render_cpu().unwrap().rgba, [255, 0, 0, 255]);
+        let gpu = frame.to_gpu_input().unwrap();
+        assert_eq!(gpu.pages, vec![vec![0, 1]]);
+        assert_eq!(
+            &gpu.channels[0][27..],
+            &rows
+                .into_iter()
+                .flatten()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        );
+        assert!(channel
+            .clone()
+            .with_scene_to_source([[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]])
+            .is_none());
+        assert!(channel
+            .with_scene_to_source([[2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]])
+            .is_none());
+    }
+
+    #[test]
     fn portable_scene_dvr_composites_channels_and_layers_in_physical_order() {
         let level = |owner, bounds: [f32; 2]| {
             PortableDvrVolumeLevel::new(
@@ -4109,6 +4518,33 @@ mod tests {
         assert_eq!(frame.rgba, [128, 126, 0, 255]);
         assert_eq!(frame.first_opacity_distance, [1.0 + 1.0 / 512.0]);
 
+        let surface = PortableDvrSceneFrameInput::new(
+            1,
+            1,
+            vec![
+                PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
+                    level(15, [0.0, 1.0]),
+                    PortableTransferFunction::new(0.0, 2.0, vec![[0; 4], [0, 255, 0, 255]])
+                        .unwrap(),
+                )])
+                .unwrap(),
+            ],
+            vec![PortableRayInterval::new([0.5, 0.5, -1.0], [0.0, 0.0, 1.0], 0.0, 2.0).unwrap()],
+            1.0 / 256.0,
+            1.0 / 256.0,
+        )
+        .unwrap()
+        .with_surface_events(vec![Some(PortableSurfaceEvent {
+            distance: 0.5,
+            color_srgb: [0, 0, 255],
+            opacity: 1.0,
+        })])
+        .unwrap()
+        .render_cpu()
+        .unwrap();
+        assert_eq!(surface.rgba, [0, 0, 255, 255]);
+        assert_eq!(surface.first_opacity_distance, [0.5]);
+
         // The four-page ceiling is global and page owners cannot alias between channels. This is
         // what lets a WGPU recorder bind four fixed buffers without silently changing which
         // scalar source an ordered channel reads.
@@ -4131,6 +4567,38 @@ mod tests {
             1.0 / 256.0,
         );
         assert!(duplicate_owner.is_none());
+    }
+
+    #[test]
+    fn portable_scene_isosurface_finds_and_shades_a_scalar_boundary() {
+        let words = (0..27)
+            .map(|linear| if linear % 3 >= 1 { 100 } else { 0 })
+            .collect::<Vec<_>>();
+        let volume = PortableDvrVolumeLevel::new(
+            [3, 3, 3],
+            [0.0; 3],
+            [3.0; 3],
+            vec![PortableTensorPage::new(101, words).unwrap()],
+        )
+        .unwrap();
+        let transfer =
+            PortableTransferFunction::new(0.0, 100.0, vec![[255, 40, 20, 0], [255, 40, 20, 255]])
+                .unwrap();
+        let channel = PortableDvrSceneChannel::new(volume, transfer)
+            .with_render_mode(PortableDvrChannelMode::Isosurface, 50.0);
+        let scene = PortableDvrSceneFrameInput::new(
+            1,
+            1,
+            vec![PortableDvrSceneLayer::new(vec![channel]).unwrap()],
+            vec![PortableRayInterval::new([-1.0, 1.5, 1.5], [1.0, 0.0, 0.0], 0.0, 5.0).unwrap()],
+            0.25,
+            1.0,
+        )
+        .unwrap();
+        let frame = scene.render_cpu().unwrap();
+        assert!(frame.first_opacity_distance[0].is_finite());
+        assert_eq!(frame.rgba[3], 255);
+        assert!(frame.rgba[0] > frame.rgba[1]);
     }
 
     #[test]
@@ -5534,6 +6002,16 @@ fn resident_scalar(base:u32, first:u32, voxel:vec3u, dims:vec3u)->ResidentScalar
   record_request(key);
   return ResidentScalar(false, 0u);
 }
+fn channel_value(base:u32, coordinate:vec3u, dims:vec3u)->ResidentScalar {
+  if(scene_word(base+15u)==1u) {
+    return resident_scalar(base, scene_word(base+3u), coordinate, dims);
+  }
+  let linear=coordinate.x+dims.x*(coordinate.y+dims.y*coordinate.z);
+  return ResidentScalar(true, channel_scalar(scene_word(base+3u),scene_word(base+4u),linear));
+}
+fn decoded_value(base:u32, word:u32)->f32 {
+  return select(f32(word),bitcast<f32>(word),scene_word(base+23u)==1u);
+}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3u) {
   let pixel=id.x; let pixels=p.width*p.height; if(pixel>=pixels){return;}
@@ -5542,7 +6020,11 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
   let origin=vec3f(bitcast<f32>(rays[ray_base]),bitcast<f32>(rays[ray_base+1u]),bitcast<f32>(rays[ray_base+2u]));
   let direction=vec3f(bitcast<f32>(rays[ray_base+3u]),bitcast<f32>(rays[ray_base+4u]),bitcast<f32>(rays[ray_base+5u]));
   let near=bitcast<f32>(rays[ray_base+6u]); let far=bitcast<f32>(rays[ray_base+7u]); let step_size=bitcast<f32>(p.step_bits);
-  var colour=vec4f(0.0); var first=bitcast<f32>(0x7f800000u); var has_first=false;
+  let surface_base=pixels*8u+pixel*2u;
+  let surface_distance=bitcast<f32>(rays[surface_base]); let surface_colour=rays[surface_base+1u];
+  let surface_alpha=1.0-byte(surface_colour,24u); var surface_done=false;
+  var colour=vec4f(0.0); var first=0.0; var has_first=false;
+  var previous_values:array<f32,16>; var previous_valid:array<u32,16>;
   let steps=u32(ceil((far-near)/step_size));
   var executed=0u; var hits=0u;
   let trace_base=pixels*2u;
@@ -5555,6 +6037,12 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
   }
   for(var step=0u; step<steps; step=step+1u) {
     let distance=near+(f32(step)+0.5)*step_size; if(distance>=far){break;}
+    if(!surface_done && surface_distance>=near && surface_distance<=distance) {
+      let remaining=1.0-colour.a;
+      colour=vec4f(colour.rgb+remaining*surface_alpha*vec3f(byte(surface_colour,16u),byte(surface_colour,8u),byte(surface_colour,0u)),colour.a+remaining*surface_alpha);
+      if(!has_first && surface_alpha>0.0){first=surface_distance;has_first=true;}
+      surface_done=true;
+    }
     executed=executed+1u;
     let point=origin+direction*distance; var sample=vec4f(0.0);
     for(var layer_index=0u; layer_index<4u; layer_index=layer_index+1u) {
@@ -5562,29 +6050,56 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
       let layer_base=layer_index*2u; let channel_offset=scene_word(layer_base); let channel_count=scene_word(layer_base+1u); var layer_sample=vec4f(0.0);
       for(var local_channel=0u; local_channel<4u; local_channel=local_channel+1u) {
         if(local_channel<channel_count) {
-        let base=metadata[0u]+(channel_offset+local_channel)*24u; let dims=vec3u(scene_word(base),scene_word(base+1u),scene_word(base+2u));
+        let channel_ordinal=channel_offset+local_channel;
+        let base=metadata[0u]+channel_ordinal*39u; let dims=vec3u(scene_word(base),scene_word(base+1u),scene_word(base+2u));
         let minimum=vec3f(bitcast<f32>(scene_word(base+5u)),bitcast<f32>(scene_word(base+6u)),bitcast<f32>(scene_word(base+7u)));
         let maximum=vec3f(bitcast<f32>(scene_word(base+8u)),bitcast<f32>(scene_word(base+9u)),bitcast<f32>(scene_word(base+10u)));
-        if(point.x >= minimum.x && point.y >= minimum.y && point.z >= minimum.z && point.x < maximum.x && point.y < maximum.y && point.z < maximum.z) {
+        let map0=vec4f(bitcast<f32>(scene_word(base+27u)),bitcast<f32>(scene_word(base+28u)),bitcast<f32>(scene_word(base+29u)),bitcast<f32>(scene_word(base+30u)));
+        let map1=vec4f(bitcast<f32>(scene_word(base+31u)),bitcast<f32>(scene_word(base+32u)),bitcast<f32>(scene_word(base+33u)),bitcast<f32>(scene_word(base+34u)));
+        let map2=vec4f(bitcast<f32>(scene_word(base+35u)),bitcast<f32>(scene_word(base+36u)),bitcast<f32>(scene_word(base+37u)),bitcast<f32>(scene_word(base+38u)));
+        let source_point=vec3f(dot(map0,vec4f(point,1.0)),dot(map1,vec4f(point,1.0)),dot(map2,vec4f(point,1.0)));
+        if(source_point.x >= minimum.x && source_point.y >= minimum.y && source_point.z >= minimum.z && source_point.x < maximum.x && source_point.y < maximum.y && source_point.z < maximum.z) {
           // Clamped: a point just inside the far face can round up to `dims` in f32, one voxel
           // past the volume; the CPU oracle clamps the same way.
-          let coordinate=min(vec3u(floor((point-minimum)/(maximum-minimum)*vec3f(dims))), dims-vec3u(1u));
+          let coordinate=min(vec3u(floor((source_point-minimum)/(maximum-minimum)*vec3f(dims))), dims-vec3u(1u));
           let linear=coordinate.x+dims.x*(coordinate.y+dims.y*coordinate.z);
-          var scalar=0u;
-          if(scene_word(base+15u)==1u) {
-            let resident=resident_scalar(base, scene_word(base+3u), coordinate, dims);
-            if(!resident.present) { continue; }
-            scalar=resident.value;
-          } else {
-            scalar=channel_scalar(scene_word(base+3u),scene_word(base+4u),linear);
-          }
-          let value=select(f32(scalar),bitcast<f32>(scalar),scene_word(base+23u)==1u);
+          let resident=channel_value(base,coordinate,dims);
+          if(!resident.present) { continue; }
+          let value=decoded_value(base,resident.value);
           let lut_offset=scene_word(base+11u); let lut_count=scene_word(base+12u);
           let lo=bitcast<f32>(scene_word(base+13u)); let hi=bitcast<f32>(scene_word(base+14u));
           let normalized=max(0.0,(value-lo)/(hi-lo));
           let index=min(u32(normalized*f32(lut_count)),lut_count-1u);
           let packed=metadata[metadata[1u]+lut_offset+index];
-          let alpha=step_corrected_alpha(byte(packed,24u),step_size/bitcast<f32>(p.opacity_reference_bits)); let remaining=1.0-layer_sample.a;
+          var alpha=step_corrected_alpha(byte(packed,24u),step_size/bitcast<f32>(p.opacity_reference_bits));
+          var shade=1.0;
+          if(scene_word(base+24u)==1u) {
+            let iso=bitcast<f32>(scene_word(base+25u));
+            let previous=select(0.0,previous_values[channel_ordinal],previous_valid[channel_ordinal]==1u);
+            previous_values[channel_ordinal]=value; previous_valid[channel_ordinal]=1u;
+            if(!((previous<iso && value>=iso)||(previous>=iso && value<iso))) { continue; }
+            let xm=vec3u(select(coordinate.x-1u,coordinate.x,coordinate.x==0u),coordinate.y,coordinate.z);
+            let xp=vec3u(min(coordinate.x+1u,dims.x-1u),coordinate.y,coordinate.z);
+            let ym=vec3u(coordinate.x,select(coordinate.y-1u,coordinate.y,coordinate.y==0u),coordinate.z);
+            let yp=vec3u(coordinate.x,min(coordinate.y+1u,dims.y-1u),coordinate.z);
+            let zm=vec3u(coordinate.x,coordinate.y,select(coordinate.z-1u,coordinate.z,coordinate.z==0u));
+            let zp=vec3u(coordinate.x,coordinate.y,min(coordinate.z+1u,dims.z-1u));
+            let sxm=channel_value(base,xm,dims); let sxp=channel_value(base,xp,dims);
+            let sym=channel_value(base,ym,dims); let syp=channel_value(base,yp,dims);
+            let szm=channel_value(base,zm,dims); let szp=channel_value(base,zp,dims);
+            if(!(sxm.present&&sxp.present&&sym.present&&syp.present&&szm.present&&szp.present)){continue;}
+            let voxel=(maximum-minimum)/vec3f(dims);
+            let source_gradient=vec3f(
+              (decoded_value(base,sxp.value)-decoded_value(base,sxm.value))/(2.0*voxel.x),
+              (decoded_value(base,syp.value)-decoded_value(base,sym.value))/(2.0*voxel.y),
+              (decoded_value(base,szp.value)-decoded_value(base,szm.value))/(2.0*voxel.z));
+            let gradient=vec3f(dot(vec3f(map0.x,map1.x,map2.x),source_gradient),dot(vec3f(map0.y,map1.y,map2.y),source_gradient),dot(vec3f(map0.z,map1.z,map2.z),source_gradient));
+            let gradient_length=length(gradient);
+            let facing=select(1.0,abs(dot(gradient/gradient_length,-direction)),gradient_length>0.0);
+            shade=0.22+0.78*min(facing,1.0);
+            alpha=f32(scene_word(base+26u)&255u)/255.0;
+          }
+          let remaining=1.0-layer_sample.a;
           if(traced && hits==0u) {
             output[trace_base+11u]=step; output[trace_base+12u]=base; output[trace_base+13u]=dims.x; output[trace_base+14u]=linear;
             output[trace_base+15u]=u32(value); output[trace_base+16u]=lut_offset; output[trace_base+17u]=lut_count; output[trace_base+18u]=index;
@@ -5593,8 +6108,9 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
           if(traced && hits==1u){output[trace_base+24u]=bitcast<u32>(alpha);}
           if(traced && hits==2u){output[trace_base+25u]=bitcast<u32>(alpha);}
           hits=hits+1u;
-          layer_sample=vec4f(layer_sample.rgb+remaining*alpha*vec3f(byte(packed,0u),byte(packed,8u),byte(packed,16u)),layer_sample.a+remaining*alpha);
+          layer_sample=vec4f(layer_sample.rgb+remaining*alpha*shade*vec3f(byte(packed,0u),byte(packed,8u),byte(packed,16u)),layer_sample.a+remaining*alpha);
         }
+        else { previous_valid[channel_ordinal]=0u; }
         }
       }
       if(traced && hits>0u && output[trace_base+26u]==0u){output[trace_base+26u]=bitcast<u32>(layer_sample.a);}
@@ -5606,11 +6122,16 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
     let remaining=1.0-colour.a; colour=vec4f(colour.rgb+remaining*sample.rgb,colour.a+remaining*sample.a);
     if(colour.a>=0.95){colour=vec4f(colour.rgb,1.0);break;}
   }
+  if(!surface_done && colour.a<0.95 && surface_distance>=near && surface_distance<far) {
+    let remaining=1.0-colour.a;
+    colour=vec4f(colour.rgb+remaining*surface_alpha*vec3f(byte(surface_colour,16u),byte(surface_colour,8u),byte(surface_colour,0u)),colour.a+remaining*surface_alpha);
+    if(!has_first && surface_alpha>0.0){first=surface_distance;has_first=true;}
+  }
   output[pixel]=u32(colour.r*255.0)|(u32(colour.g*255.0)<<8u)|(u32(colour.b*255.0)<<16u)|(u32(colour.a*255.0)<<24u);
-  output[pixels+pixel]=bitcast<u32>(first);
+  output[pixels+pixel]=select(0x7f800000u,bitcast<u32>(first),has_first);
   if(traced) {
     output[trace_base+9u]=executed; output[trace_base+10u]=hits; output[trace_base+21u]=bitcast<u32>(colour.r);
-    output[trace_base+22u]=bitcast<u32>(colour.a); output[trace_base+23u]=bitcast<u32>(first);
+    output[trace_base+22u]=bitcast<u32>(colour.a); output[trace_base+23u]=select(0x7f800000u,bitcast<u32>(first),has_first);
   }
 }
 "#;

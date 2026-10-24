@@ -1803,7 +1803,7 @@ fn cross2(from_point:vec2f, to_point:vec2f, at:vec2f)->f32 {
 struct Coverage { covered:bool, distance:f32, colour:u32 };
 fn coverage(base:u32, pixel:vec2f)->Coverage {
   let kind=records[base];
-  let colour=records[base+2u] & 0x00ffffffu;
+  let colour=records[base+2u];
   let radius=bitcast<f32>(records[base+3u]);
   let a=vec2f(bitcast<f32>(records[base+4u]),bitcast<f32>(records[base+5u]));
   let ad=bitcast<f32>(records[base+6u]);
@@ -1837,14 +1837,19 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
   var has_best=false; var best=0.0; var best_colour=0u;
   for(var primitive=0u; primitive<p.primitive_count; primitive=primitive+1u) {
     let hit=coverage(primitive*13u, pixel);
-    if(hit.covered && hit.distance<=limit) {
+    if(hit.covered && hit.distance<=limit && (hit.colour>>24u)<255u) {
       if(!has_best || hit.distance<best) { has_best=true; best=hit.distance; best_colour=hit.colour; }
     }
   }
   var word=rgba[index];
   if(has_best) {
     let r=(best_colour>>16u)&255u; let g=(best_colour>>8u)&255u; let b=best_colour&255u;
-    word = r | (g<<8u) | (b<<16u) | (255u<<24u);
+    let alpha=1.0-f32(best_colour>>24u)/255.0;
+    let dst_alpha=f32((word>>24u)&255u)/255.0;
+    let out_alpha=alpha+dst_alpha*(1.0-alpha);
+    let dst=vec3f(f32(word&255u),f32((word>>8u)&255u),f32((word>>16u)&255u));
+    let rgb=(vec3f(f32(r),f32(g),f32(b))*alpha+dst*dst_alpha*(1.0-alpha))/out_alpha;
+    word = u32(round(rgb.r)) | (u32(round(rgb.g))<<8u) | (u32(round(rgb.b))<<16u) | (u32(round(out_alpha*255.0))<<24u);
   }
   output[index]=word;
 }
@@ -1896,6 +1901,47 @@ mod tests {
             .collect::<Vec<_>>();
         keys.sort_unstable();
         keys
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn rigid_scene_sampling_matches_cpu_without_resampling_source_pages() {
+        let volume = PortableDvrVolumeLevel::new(
+            [2, 1, 1],
+            [-0.5; 3],
+            [1.5, 0.5, 0.5],
+            vec![PortableTensorPage::new(241, vec![0, 1]).unwrap()],
+        )
+        .unwrap();
+        let transfer =
+            PortableTransferFunction::new(0., 1., vec![[0; 4], [255, 0, 0, 255]]).unwrap();
+        let channel = PortableDvrSceneChannel::new(volume, transfer)
+            .with_scene_to_source([[0., 1., 0., -20.], [-1., 0., 0., 10.], [0., 0., 1., -30.]])
+            .unwrap();
+        let scene = PortableDvrSceneFrameInput::new(
+            2,
+            1,
+            vec![PortableDvrSceneLayer::new(vec![channel]).unwrap()],
+            vec![
+                PortableRayInterval::new([10., 21., 28.], [0., 0., 1.], 0., 4.).unwrap(),
+                PortableRayInterval::new([10., 23., 28.], [0., 0., 1.], 0., 4.).unwrap(),
+            ],
+            1. / 256.,
+            1. / 256.,
+        )
+        .unwrap();
+        let expected = scene.render_cpu().unwrap();
+        assert_eq!(expected.rgba, [255, 0, 0, 255, 0, 0, 0, 0]);
+        assert_eq!(scene.to_gpu_input().unwrap().pages, vec![vec![0, 1]]);
+        let (device, queue) = local_device();
+        let (actual, trace) = WgpuOperatorRecorder::new(&device, &queue)
+            .record_dvr_scene_frame_traced(&scene)
+            .unwrap();
+        assert!(
+            actual == expected,
+            "{}",
+            scene_divergence_report(&actual, &expected, &trace)
+        );
     }
 
     #[test]
