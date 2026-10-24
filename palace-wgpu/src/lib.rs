@@ -4,7 +4,11 @@
 //! recorder boundary: bounded storage pages, queue completion, and fixed operator kernels have
 //! no Vulkan descriptors, push constants, buffer addresses, or binding arrays.
 
-use std::sync::mpsc;
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    sync::{mpsc, Arc, Mutex, OnceLock},
+};
 
 use palace_core::gpu::{
     PortableAnnotationCompositeInput, PortableChunkedChannel, PortableDvrFrameInput,
@@ -20,6 +24,11 @@ pub const PAGE_BYTES: u64 = 4 * 1024 * 1024;
 pub struct WgpuOperatorRecorder<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
+    scene_pipeline: Option<&'a OnceLock<ScenePipeline>>,
+    annotation_pipeline: Option<&'a OnceLock<ScenePipeline>>,
+    scene_pages: Option<&'a Mutex<ScenePageCache>>,
+    scene_buffers: Option<&'a Mutex<SceneBufferCache>>,
+    scene_bind_group: Option<&'a Mutex<Option<CachedSceneBindGroup>>>,
 }
 
 /// Owned recorder suitable for installing in `RunTimeBuilder`. WGPU device and queue handles are
@@ -28,11 +37,274 @@ pub struct WgpuOperatorRecorder<'a> {
 pub struct WgpuRuntimeRecorder {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    scene_pipeline: OnceLock<ScenePipeline>,
+    annotation_pipeline: OnceLock<ScenePipeline>,
+    scene_pages: Mutex<ScenePageCache>,
+    scene_buffers: Mutex<SceneBufferCache>,
+    scene_bind_group: Mutex<Option<CachedSceneBindGroup>>,
+}
+
+impl fmt::Debug for WgpuRuntimeRecorder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WgpuRuntimeRecorder")
+            .field("scene_pipeline_ready", &self.scene_pipeline.get().is_some())
+            .field(
+                "annotation_pipeline_ready",
+                &self.annotation_pipeline.get().is_some(),
+            )
+            .field(
+                "cached_scene_pages",
+                &self
+                    .scene_pages
+                    .lock()
+                    .map(|cache| cache.entries.len())
+                    .ok(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+struct ScenePipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+const DEFAULT_SCENE_PAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct CachedScenePage {
+    page: PortableTensorPage,
+    buffer: Arc<wgpu::Buffer>,
+    bytes: usize,
+}
+
+struct ScenePageCache {
+    entries: VecDeque<CachedScenePage>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct SceneBufferCache {
+    entries: HashMap<&'static str, CachedSceneBuffer>,
+}
+
+struct CachedSceneBuffer {
+    buffer: Arc<wgpu::Buffer>,
+    bytes: u64,
+}
+
+struct CachedSceneBindGroup {
+    buffers: [usize; 9],
+    group: Arc<wgpu::BindGroup>,
+}
+
+impl SceneBufferCache {
+    fn buffer_for(
+        &mut self,
+        device: &wgpu::Device,
+        role: &'static str,
+        label: &str,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Arc<wgpu::Buffer> {
+        let bytes = bytes.max(4);
+        if let Some(entry) = self.entries.get(role).filter(|entry| entry.bytes >= bytes) {
+            return entry.buffer.clone();
+        }
+        let buffer = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.next_power_of_two(),
+            usage,
+            mapped_at_creation: false,
+        }));
+        self.entries.insert(
+            role,
+            CachedSceneBuffer {
+                buffer: buffer.clone(),
+                bytes: bytes.next_power_of_two(),
+            },
+        );
+        buffer
+    }
+}
+
+impl Default for ScenePageCache {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            max_bytes: DEFAULT_SCENE_PAGE_CACHE_BYTES,
+        }
+    }
+}
+
+impl ScenePageCache {
+    fn buffer_for(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        page: &PortableTensorPage,
+        label: &str,
+    ) -> Result<Arc<wgpu::Buffer>, String> {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.page.shares_storage_with(page))
+        {
+            let entry = self.entries.remove(index).expect("found scene page");
+            let buffer = entry.buffer.clone();
+            self.entries.push_back(entry);
+            return Ok(buffer);
+        }
+        let bytes = page
+            .words()
+            .len()
+            .max(1)
+            .checked_mul(4)
+            .ok_or_else(|| "portable scene page byte count overflows".to_owned())?;
+        let size = u64::try_from(bytes)
+            .map_err(|_| "portable scene page is too large for WGPU".to_owned())?;
+        let buffer = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        if !page.words().is_empty() {
+            queue.write_buffer(&buffer, 0, words_to_bytes(page.words()));
+        }
+        if bytes <= self.max_bytes {
+            while self.bytes.saturating_add(bytes) > self.max_bytes {
+                let Some(evicted) = self.entries.pop_front() else {
+                    break;
+                };
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
+            self.bytes += bytes;
+            self.entries.push_back(CachedScenePage {
+                page: page.clone(),
+                buffer: buffer.clone(),
+                bytes,
+            });
+        }
+        Ok(buffer)
+    }
 }
 
 impl WgpuRuntimeRecorder {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        Self { device, queue }
+        Self {
+            device,
+            queue,
+            scene_pipeline: OnceLock::new(),
+            annotation_pipeline: OnceLock::new(),
+            scene_pages: Mutex::new(ScenePageCache::default()),
+            scene_buffers: Mutex::new(SceneBufferCache::default()),
+            scene_bind_group: Mutex::new(None),
+        }
+    }
+
+    /// The admitted device and queue owned by this recorder.
+    ///
+    /// Routes which have not yet moved behind the persistent recorder can still share the same
+    /// adapter without acquiring a second device. New frame paths should prefer the recorder's
+    /// methods so their pipelines are retained as well.
+    pub fn device_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
+    /// Compile the fixed frame pipelines without allocating frame-sized buffers or submitting a
+    /// dummy render. Servers call this once during startup so the first interactive annotation
+    /// frame does not pay adapter shader compilation latency.
+    pub fn prepare_frame_pipelines(&self) {
+        self.scene_pipeline
+            .get_or_init(|| create_scene_pipeline(&self.device));
+        self.annotation_pipeline
+            .get_or_init(|| create_annotation_pipeline(&self.device));
+    }
+
+    pub fn record_dvr_scene_frame_with_residency(
+        &self,
+        input: &PortableDvrSceneFrameInput,
+        residency: Option<&PortablePageTable>,
+        request_capacity: usize,
+        request_probes: usize,
+    ) -> Result<(PortableFrameAttachments, Vec<u32>, Vec<u32>), String> {
+        WgpuOperatorRecorder::with_pipeline_caches(
+            &self.device,
+            &self.queue,
+            &self.scene_pipeline,
+            &self.annotation_pipeline,
+            &self.scene_pages,
+            &self.scene_buffers,
+            &self.scene_bind_group,
+        )
+        .record_dvr_scene_frame_with_residency(
+            input,
+            residency,
+            request_capacity,
+            request_probes,
+        )
+    }
+
+    /// Run the same residency shader without copying or mapping its frame-sized colour/depth
+    /// output. Incomplete demand passes need only the compact chunk-request table; the caller
+    /// performs one ordinary presentation pass after that table becomes empty.
+    pub fn record_dvr_scene_feedback_with_residency(
+        &self,
+        input: &PortableDvrSceneFrameInput,
+        residency: Option<&PortablePageTable>,
+        request_capacity: usize,
+        request_probes: usize,
+    ) -> Result<Vec<u32>, String> {
+        WgpuOperatorRecorder::with_pipeline_caches(
+            &self.device,
+            &self.queue,
+            &self.scene_pipeline,
+            &self.annotation_pipeline,
+            &self.scene_pages,
+            &self.scene_buffers,
+            &self.scene_bind_group,
+        )
+        .record_dvr_scene_feedback_with_residency(
+            input,
+            residency,
+            request_capacity,
+            request_probes,
+        )
+    }
+
+    pub fn record_dvr_scene_frame(
+        &self,
+        input: &PortableDvrSceneFrameInput,
+    ) -> Result<PortableFrameAttachments, String> {
+        self.record_dvr_scene_frame_with_residency(input, None, 1, 1)
+            .map(|(frame, _, _)| frame)
+    }
+
+    pub fn record_dvr_scene_frame_traced(
+        &self,
+        input: &PortableDvrSceneFrameInput,
+    ) -> Result<(PortableFrameAttachments, Vec<u32>), String> {
+        self.record_dvr_scene_frame_with_residency(input, None, 1, 1)
+            .map(|(frame, trace, _)| (frame, trace))
+    }
+
+    pub fn record_annotation_composite(
+        &self,
+        input: &PortableAnnotationCompositeInput,
+    ) -> Result<PortableFrameAttachments, String> {
+        WgpuOperatorRecorder::with_pipeline_caches(
+            &self.device,
+            &self.queue,
+            &self.scene_pipeline,
+            &self.annotation_pipeline,
+            &self.scene_pages,
+            &self.scene_buffers,
+            &self.scene_bind_group,
+        )
+        .record_annotation_composite(input)
     }
 }
 
@@ -62,20 +334,48 @@ impl PortableOperatorRecorder for WgpuRuntimeRecorder {
         &self,
         input: &PortableDvrSceneFrameInput,
     ) -> Result<PortableFrameAttachments, String> {
-        WgpuOperatorRecorder::new(&self.device, &self.queue).record_dvr_scene_frame(input)
+        WgpuRuntimeRecorder::record_dvr_scene_frame(self, input)
     }
 
     fn record_portable_annotation_composite(
         &self,
         input: &PortableAnnotationCompositeInput,
     ) -> Result<PortableFrameAttachments, String> {
-        WgpuOperatorRecorder::new(&self.device, &self.queue).record_annotation_composite(input)
+        WgpuRuntimeRecorder::record_annotation_composite(self, input)
     }
 }
 
 impl<'a> WgpuOperatorRecorder<'a> {
     pub const fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> Self {
-        Self { device, queue }
+        Self {
+            device,
+            queue,
+            scene_pipeline: None,
+            annotation_pipeline: None,
+            scene_pages: None,
+            scene_buffers: None,
+            scene_bind_group: None,
+        }
+    }
+
+    fn with_pipeline_caches(
+        device: &'a wgpu::Device,
+        queue: &'a wgpu::Queue,
+        scene_pipeline: &'a OnceLock<ScenePipeline>,
+        annotation_pipeline: &'a OnceLock<ScenePipeline>,
+        scene_pages: &'a Mutex<ScenePageCache>,
+        scene_buffers: &'a Mutex<SceneBufferCache>,
+        scene_bind_group: &'a Mutex<Option<CachedSceneBindGroup>>,
+    ) -> Self {
+        Self {
+            device,
+            queue,
+            scene_pipeline: Some(scene_pipeline),
+            annotation_pipeline: Some(annotation_pipeline),
+            scene_pages: Some(scene_pages),
+            scene_buffers: Some(scene_buffers),
+            scene_bind_group: Some(scene_bind_group),
+        }
     }
 
     /// Executes ordered physical-scene DVR from the core-owned fixed-binding representation.
@@ -110,6 +410,45 @@ impl<'a> WgpuOperatorRecorder<'a> {
         request_capacity: usize,
         request_probes: usize,
     ) -> Result<(PortableFrameAttachments, Vec<u32>, Vec<u32>), String> {
+        let (rendered, trace, requests) = self.record_dvr_scene_with_residency(
+            input,
+            residency,
+            request_capacity,
+            request_probes,
+            true,
+        )?;
+        Ok((
+            rendered.ok_or("scene presentation pass omitted its output")?,
+            trace,
+            requests,
+        ))
+    }
+
+    pub fn record_dvr_scene_feedback_with_residency(
+        &self,
+        input: &PortableDvrSceneFrameInput,
+        residency: Option<&PortablePageTable>,
+        request_capacity: usize,
+        request_probes: usize,
+    ) -> Result<Vec<u32>, String> {
+        self.record_dvr_scene_with_residency(
+            input,
+            residency,
+            request_capacity,
+            request_probes,
+            false,
+        )
+        .map(|(_, _, requests)| requests)
+    }
+
+    fn record_dvr_scene_with_residency(
+        &self,
+        input: &PortableDvrSceneFrameInput,
+        residency: Option<&PortablePageTable>,
+        request_capacity: usize,
+        request_probes: usize,
+        read_output: bool,
+    ) -> Result<(Option<PortableFrameAttachments>, Vec<u32>, Vec<u32>), String> {
         let dispatch = scene_dvr_dispatch(input, residency, request_capacity, request_probes)?;
         let pixels = dispatch.pixels;
         let output_words = dispatch.output_words;
@@ -119,109 +458,132 @@ impl<'a> WgpuOperatorRecorder<'a> {
                 .ok_or("portable scene DVR output byte count overflows")?,
         )
         .map_err(|_| "portable scene DVR output is too large".to_owned())?;
+        // `PortableDvrSceneGpuInput` preserves this declared layer/channel/page order. Retain the
+        // immutable page allocation as the upload identity; owner tags may be reused by a later
+        // residency generation and therefore are not a safe cache key by themselves.
+        let input_pages = input
+            .layers()
+            .iter()
+            .flat_map(|layer| layer.channels())
+            .flat_map(|channel| channel.volume().pages())
+            .collect::<Vec<_>>();
         let pages = dispatch
             .pages
             .iter()
             .enumerate()
             .map(|(index, words)| {
-                self.word_storage_buffer(&format!("scene scalar page {index}"), words, false)
+                let label = format!("scene scalar page {index}");
+                match (self.scene_pages, input_pages.get(index)) {
+                    (Some(cache), Some(page)) if page.words().len() == words.len() => cache
+                        .lock()
+                        .map_err(|_| "portable scene page cache lock was poisoned".to_owned())?
+                        .buffer_for(self.device, self.queue, page, &label),
+                    _ => self.word_storage_buffer(&label, words, false).map(Arc::new),
+                }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let scene_data = self.word_storage_buffer(
+        let scene_data = self.cached_scene_word_buffer(
+            "metadata",
             "scene metadata and transfer LUT",
             &dispatch.scene_data,
             false,
         )?;
-        let rays = self.word_storage_buffer("scene rays", &dispatch.rays, false)?;
+        let rays = self.cached_scene_word_buffer("rays", "scene rays", &dispatch.rays, false)?;
         let request_capacity = dispatch.request_capacity;
-        let request_buffer = self.word_storage_buffer(
+        let request_buffer = self.cached_scene_word_buffer(
+            "requests",
             "scene chunk requests",
             &vec![u32::MAX; request_capacity],
             true,
         )?;
-        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene DVR output"),
-            size: output_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let output = self.cached_scene_buffer(
+            "output",
+            "scene DVR output",
+            output_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?;
         let params = dispatch.params;
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene DVR parameters"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = self.cached_scene_buffer(
+            "uniform",
+            "scene DVR parameters",
+            64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
         self.queue
             .write_buffer(&uniform, 0, &words_to_bytes(&params));
-        let layout = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("scene DVR layout"),
+        let temporary_pipeline;
+        let pipeline = if let Some(cache) = self.scene_pipeline {
+            cache.get_or_init(|| create_scene_pipeline(self.device))
+        } else {
+            temporary_pipeline = create_scene_pipeline(self.device);
+            &temporary_pipeline
+        };
+        let group_buffers = [
+            Arc::as_ptr(&pages[0]) as usize,
+            Arc::as_ptr(&pages[1]) as usize,
+            Arc::as_ptr(&pages[2]) as usize,
+            Arc::as_ptr(&pages[3]) as usize,
+            Arc::as_ptr(&scene_data) as usize,
+            Arc::as_ptr(&rays) as usize,
+            Arc::as_ptr(&output) as usize,
+            Arc::as_ptr(&uniform) as usize,
+            Arc::as_ptr(&request_buffer) as usize,
+        ];
+        let create_group = || {
+            Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene DVR group"),
+                layout: &pipeline.layout,
                 entries: &[
-                    layout_entry(0, true),
-                    layout_entry(1, true),
-                    layout_entry(2, true),
-                    layout_entry(3, true),
-                    layout_entry(4, true),
-                    layout_entry(5, true),
-                    layout_entry(6, false),
-                    uniform_layout_entry(7),
-                    layout_entry(8, false),
+                    buffer_entry(0, &pages[0]),
+                    buffer_entry(1, &pages[1]),
+                    buffer_entry(2, &pages[2]),
+                    buffer_entry(3, &pages[3]),
+                    buffer_entry(4, &scene_data),
+                    buffer_entry(5, &rays),
+                    buffer_entry(6, &output),
+                    buffer_entry(7, &uniform),
+                    buffer_entry(8, &request_buffer),
                 ],
-            });
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene DVR group"),
-            layout: &layout,
-            entries: &[
-                buffer_entry(0, &pages[0]),
-                buffer_entry(1, &pages[1]),
-                buffer_entry(2, &pages[2]),
-                buffer_entry(3, &pages[3]),
-                buffer_entry(4, &scene_data),
-                buffer_entry(5, &rays),
-                buffer_entry(6, &output),
-                buffer_entry(7, &uniform),
-                buffer_entry(8, &request_buffer),
-            ],
-        });
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("scene DVR shader"),
-                source: wgpu::ShaderSource::Wgsl(SCENE_DVR_SHADER.into()),
-            });
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("scene DVR pipeline layout"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("scene DVR pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene DVR readback"),
-            size: output_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+            }))
+        };
+        let group = if let Some(cache) = self.scene_bind_group {
+            let mut cache = cache
+                .lock()
+                .map_err(|_| "portable scene bind-group cache lock was poisoned".to_owned())?;
+            if let Some(hit) = cache
+                .as_ref()
+                .filter(|entry| entry.buffers == group_buffers)
+            {
+                hit.group.clone()
+            } else {
+                let group = create_group();
+                *cache = Some(CachedSceneBindGroup {
+                    buffers: group_buffers,
+                    group: group.clone(),
+                });
+                group
+            }
+        } else {
+            create_group()
+        };
+        let readback = read_output
+            .then(|| {
+                self.cached_scene_buffer(
+                    "output-readback",
+                    "scene DVR readback",
+                    output_bytes,
+                    wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                )
+            })
+            .transpose()?;
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &[]);
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, group.as_ref(), &[]);
             pass.dispatch_workgroups(
                 u32::try_from(pixels.div_ceil(64))
                     .map_err(|_| "portable scene DVR dispatch overflows u32")?,
@@ -229,21 +591,26 @@ impl<'a> WgpuOperatorRecorder<'a> {
                 1,
             );
         }
-        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output_bytes);
+        if let Some(readback) = &readback {
+            encoder.copy_buffer_to_buffer(&output, 0, readback, 0, output_bytes);
+        }
         let request_bytes = u64::try_from(request_capacity * 4)
             .map_err(|_| "scene request table is too large".to_owned())?;
-        let request_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene request readback"),
-            size: request_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let request_readback = self.cached_scene_buffer(
+            "request-readback",
+            "scene request readback",
+            request_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        )?;
         encoder.copy_buffer_to_buffer(&request_buffer, 0, &request_readback, 0, request_bytes);
         self.queue.submit([encoder.finish()]);
-        let values = self.read_words(&readback, output_words)?;
         let requests = self.read_words(&request_readback, request_capacity)?;
+        let Some(readback) = readback else {
+            return Ok((None, Vec::new(), requests));
+        };
+        let values = self.read_words(&readback, output_words)?;
         let (rendered, trace) = scene_frame_from_output(input.width, input.height, &values)?;
-        Ok((rendered, trace, requests))
+        Ok((Some(rendered), trace, requests))
     }
 
     /// Composite ordered projected annotations over an already-rendered scene frame.
@@ -265,20 +632,30 @@ impl<'a> WgpuOperatorRecorder<'a> {
                 .ok_or("portable annotation composite output overflows")?,
         )
         .map_err(|_| "portable annotation composite output is too large".to_owned())?;
-        let rgba = self.word_storage_buffer("annotation frame colour", &packet.rgba, false)?;
-        let depth = self.word_storage_buffer(
+        let rgba = self.cached_scene_word_buffer(
+            "annotation-rgba",
+            "annotation frame colour",
+            &packet.rgba,
+            false,
+        )?;
+        let depth = self.cached_scene_word_buffer(
+            "annotation-depth",
             "annotation frame first opacity",
             &packet.first_opacity_distance,
             false,
         )?;
-        let records =
-            self.word_storage_buffer("annotation primitive records", &packet.primitives, false)?;
-        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("annotation composite output"),
-            size: output_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let records = self.cached_scene_word_buffer(
+            "annotation-records",
+            "annotation primitive records",
+            &packet.primitives,
+            false,
+        )?;
+        let output = self.cached_scene_buffer(
+            "annotation-output",
+            "annotation composite output",
+            output_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?;
         let params = [
             input.frame().width,
             input.frame().height,
@@ -286,29 +663,24 @@ impl<'a> WgpuOperatorRecorder<'a> {
                 .map_err(|_| "portable annotation composite has too many primitives")?,
             0,
         ];
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("annotation composite parameters"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = self.cached_scene_buffer(
+            "annotation-uniform",
+            "annotation composite parameters",
+            16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
         self.queue
             .write_buffer(&uniform, 0, &words_to_bytes(&params));
-        let layout = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("annotation composite layout"),
-                entries: &[
-                    layout_entry(0, true),
-                    layout_entry(1, true),
-                    layout_entry(2, true),
-                    layout_entry(3, false),
-                    uniform_layout_entry(4),
-                ],
-            });
+        let temporary_pipeline;
+        let pipeline = if let Some(cache) = self.annotation_pipeline {
+            cache.get_or_init(|| create_annotation_pipeline(self.device))
+        } else {
+            temporary_pipeline = create_annotation_pipeline(self.device);
+            &temporary_pipeline
+        };
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("annotation composite group"),
-            layout: &layout,
+            layout: &pipeline.layout,
             entries: &[
                 buffer_entry(0, &rgba),
                 buffer_entry(1, &depth),
@@ -317,41 +689,18 @@ impl<'a> WgpuOperatorRecorder<'a> {
                 buffer_entry(4, &uniform),
             ],
         });
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("annotation composite shader"),
-                source: wgpu::ShaderSource::Wgsl(ANNOTATION_COMPOSITE_SHADER.into()),
-            });
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("annotation composite pipeline layout"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("annotation composite pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("annotation composite readback"),
-            size: output_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let readback = self.cached_scene_buffer(
+            "annotation-readback",
+            "annotation composite readback",
+            output_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        )?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipeline);
+            pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(
                 u32::try_from(pixels.div_ceil(64))
@@ -1226,6 +1575,62 @@ impl<'a> WgpuOperatorRecorder<'a> {
         self.read_words(&readback, output_words)
     }
 
+    fn cached_scene_buffer(
+        &self,
+        role: &'static str,
+        label: &str,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<Arc<wgpu::Buffer>, String> {
+        match self.scene_buffers {
+            Some(cache) => cache
+                .lock()
+                .map_err(|_| "portable scene buffer cache lock was poisoned".to_owned())
+                .map(|mut cache| cache.buffer_for(self.device, role, label, bytes, usage)),
+            None => Ok(Arc::new(self.device.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: bytes.max(4),
+                    usage,
+                    mapped_at_creation: false,
+                },
+            ))),
+        }
+    }
+
+    fn cached_scene_word_buffer(
+        &self,
+        role: &'static str,
+        label: &str,
+        words: &[u32],
+        writable: bool,
+    ) -> Result<Arc<wgpu::Buffer>, String> {
+        let bytes = u64::try_from(
+            words
+                .len()
+                .max(1)
+                .checked_mul(4)
+                .ok_or("portable scene buffer overflows")?,
+        )
+        .map_err(|_| "portable scene buffer is too large")?;
+        let buffer = self.cached_scene_buffer(
+            role,
+            label,
+            bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | if writable {
+                    wgpu::BufferUsages::COPY_SRC
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
+        )?;
+        if !words.is_empty() {
+            self.queue.write_buffer(&buffer, 0, words_to_bytes(words));
+        }
+        Ok(buffer)
+    }
+
     fn word_storage_buffer(
         &self,
         label: &str,
@@ -1578,6 +1983,72 @@ fn words_to_bytes(words: &[u32]) -> &[u8] {
     // and every camera-ray table on every frame.
     bytemuck::cast_slice(words)
 }
+fn create_scene_pipeline(device: &wgpu::Device) -> ScenePipeline {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene DVR layout"),
+        entries: &[
+            layout_entry(0, true),
+            layout_entry(1, true),
+            layout_entry(2, true),
+            layout_entry(3, true),
+            layout_entry(4, true),
+            layout_entry(5, true),
+            layout_entry(6, false),
+            uniform_layout_entry(7),
+            layout_entry(8, false),
+        ],
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("scene DVR shader"),
+        source: wgpu::ShaderSource::Wgsl(SCENE_DVR_SHADER.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene DVR pipeline layout"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("scene DVR pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    ScenePipeline { layout, pipeline }
+}
+
+fn create_annotation_pipeline(device: &wgpu::Device) -> ScenePipeline {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("annotation composite layout"),
+        entries: &[
+            layout_entry(0, true),
+            layout_entry(1, true),
+            layout_entry(2, true),
+            layout_entry(3, false),
+            uniform_layout_entry(4),
+        ],
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("annotation composite shader"),
+        source: wgpu::ShaderSource::Wgsl(ANNOTATION_COMPOSITE_SHADER.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("annotation composite pipeline layout"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("annotation composite pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    ScenePipeline { layout, pipeline }
+}
+
 fn layout_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -1934,9 +2405,23 @@ mod tests {
         assert_eq!(expected.rgba, [255, 0, 0, 255, 0, 0, 0, 0]);
         assert_eq!(scene.to_gpu_input().unwrap().pages, vec![vec![0, 1]]);
         let (device, queue) = local_device();
-        let (actual, trace) = WgpuOperatorRecorder::new(&device, &queue)
-            .record_dvr_scene_frame_traced(&scene)
-            .unwrap();
+        let recorder = WgpuRuntimeRecorder::new(device, queue);
+        assert!(recorder.scene_pipeline.get().is_none());
+        let (actual, trace) = recorder.record_dvr_scene_frame_traced(&scene).unwrap();
+        assert_eq!(recorder.scene_pages.lock().unwrap().entries.len(), 1);
+        let first_pipeline = recorder.scene_pipeline.get().unwrap() as *const ScenePipeline;
+        let repeated = recorder.record_dvr_scene_frame(&scene).unwrap();
+        assert_eq!(repeated, actual);
+        assert_eq!(
+            recorder.scene_pages.lock().unwrap().entries.len(),
+            1,
+            "repeat frames must reuse the immutable page upload"
+        );
+        assert_eq!(
+            recorder.scene_pipeline.get().unwrap() as *const ScenePipeline,
+            first_pipeline,
+            "repeat frames must retain the compiled scene pipeline"
+        );
         assert!(
             actual == expected,
             "{}",
@@ -2644,9 +3129,18 @@ mod tests {
             PortablePageTableInsert::Inserted
         );
         let (device, queue) = local_device();
-        let (actual, trace, requests) = WgpuOperatorRecorder::new(&device, &queue)
+        let recorder = WgpuOperatorRecorder::new(&device, &queue);
+        let feedback = recorder
+            .record_dvr_scene_feedback_with_residency(&demand, Some(&table), 16, 4)
+            .unwrap();
+        let (actual, trace, requests) = recorder
             .record_dvr_scene_frame_with_residency(&demand, Some(&table), 16, 4)
             .unwrap();
+        assert_eq!(
+            recorded_keys(&feedback),
+            recorded_keys(&requests),
+            "feedback-only and presentation passes must report identical residency"
+        );
         assert!(
             recorded_keys(&requests).is_empty(),
             "both channels are resident, so nothing may be requested"

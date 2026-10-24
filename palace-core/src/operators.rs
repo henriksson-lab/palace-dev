@@ -1,4 +1,5 @@
 pub mod aggregation;
+pub mod annotation_composite;
 pub mod array;
 pub mod const_chunks;
 pub mod conv;

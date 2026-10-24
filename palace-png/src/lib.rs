@@ -14,6 +14,7 @@ use palace_core::{
     dim::*,
     gpu::{Access, Stage},
     operator::OperatorNetworkNode,
+    storage::DataVersionType,
     task::OpaqueTaskContext,
     vulkan::{memory::copy_to_cpu, DstBarrierInfo, SrcBarrierInfo},
 };
@@ -145,6 +146,12 @@ pub struct FrameAttachments {
     ray_distance: Option<RayDistanceFrame>,
 }
 
+/// One Palace progressive result and the version of the color operator that produced it.
+pub struct VersionedFrameAttachments {
+    pub attachments: FrameAttachments,
+    pub version: DataVersionType,
+}
+
 impl FrameAttachments {
     pub fn new(
         color: RgbaFrame,
@@ -254,6 +261,41 @@ pub async fn read_attachments<'cref, 'inv: 'cref, 'op: 'inv>(
     FrameAttachments::new(read_rgba(ctx, input).await?, None)
 }
 
+/// Resolve a colour frame and retain it on the Palace Vulkan device, returning only its
+/// progressive version. This is the refinement primitive for remote renderers: intermediate
+/// passes must advance Palace residency without copying a full image to the CPU merely to learn
+/// whether the frame is final.
+pub async fn resolve_gpu_version<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    input: &'inv FrameOperator,
+) -> Result<DataVersionType, palace_core::Error> {
+    if input.metadata.dimensions != input.metadata.chunk_size.global() {
+        return Err("GPU-only frame resolution requires one complete image chunk".into());
+    }
+    let device = ctx.first_device();
+    let chunk = input.metadata.chunk_index(&Vector::fill(0.into()));
+    let image = ctx
+        .submit(input.chunks.request_gpu(
+            device.id,
+            chunk,
+            DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ),
+        ))
+        .await;
+    Ok(image.version)
+}
+
+/// Resolve colour plus its version without requesting the raycaster's depth state cache.
+pub async fn read_colour_attachments_versioned<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    input: &'inv FrameOperator,
+) -> Result<VersionedFrameAttachments, palace_core::Error> {
+    let (color, version) = read_rgba_versioned(ctx, input).await?;
+    Ok(VersionedFrameAttachments {
+        attachments: FrameAttachments::new(color, None)?,
+        version,
+    })
+}
+
 /// Resolves the paired surfaces produced by Palace's raycaster.
 ///
 /// Unlike [`read_attachments`], this function is specific to the raycast operator: it reads the
@@ -265,37 +307,52 @@ pub async fn read_raycast_attachments<'cref, 'inv: 'cref, 'op: 'inv>(
     color_input: &'inv FrameOperator,
     raycast_producer: &'inv FrameOperator,
 ) -> Result<FrameAttachments, palace_core::Error> {
+    Ok(
+        read_raycast_attachments_versioned(ctx, color_input, raycast_producer)
+            .await?
+            .attachments,
+    )
+}
+
+pub async fn read_raycast_attachments_versioned<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    color_input: &'inv FrameOperator,
+    raycast_producer: &'inv FrameOperator,
+) -> Result<VersionedFrameAttachments, palace_core::Error> {
     let metadata = raycast_producer.metadata;
     let device = ctx.first_device();
-    let chunk_id = metadata.chunk_index(&Vector::fill(0.into()));
     // State-cache pages use the raycaster's fixed output chunk allocation; only the leading
     // physical frame extent is visible for a smaller edge chunk.
     let cache_values = metadata.chunk_size.hmul();
     let layout = std::alloc::Layout::array::<f32>(cache_values)?;
-    let state = ctx
-        .submit(ctx.access_state_cache_gpu_for(
-            device,
-            raycast_producer.chunks.descriptor().id,
-            chunk_id,
-            "state_depth",
-            layout,
-        ))
-        .await;
     // Reserve the producer-owned cache before its colour request is scheduled. The raycaster
     // will then observe this same allocation as `Existing`, rather than a later reader creating
     // a second cache generation after the producer has finished. A fresh surface starts at the
     // explicit no-hit sentinel so pixels the progressive pass has not reached remain valid.
-    let state = state.init(|state| {
-        device.with_cmd_buffer(|cmd| unsafe {
-            device.functions().cmd_fill_buffer(
-                cmd.raw(),
-                state.buffer,
-                0,
-                vk::WHOLE_SIZE,
-                0x7F80_0000,
-            );
+    let mut states = Vec::with_capacity(metadata.num_chunks());
+    for chunk_id in metadata.chunk_indices() {
+        let state = ctx
+            .submit(ctx.access_state_cache_gpu_for(
+                device,
+                raycast_producer.chunks.descriptor().id,
+                chunk_id,
+                "state_depth",
+                layout,
+            ))
+            .await;
+        let state = state.init(|state| {
+            device.with_cmd_buffer(|cmd| unsafe {
+                device.functions().cmd_fill_buffer(
+                    cmd.raw(),
+                    state.buffer,
+                    0,
+                    vk::WHOLE_SIZE,
+                    0x7F80_0000,
+                );
+            });
         });
-    });
+        states.push((chunk_id, state));
+    }
     ctx.submit(device.barrier(
         SrcBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_WRITE),
         DstBarrierInfo::from_semantics(
@@ -304,48 +361,51 @@ pub async fn read_raycast_attachments<'cref, 'inv: 'cref, 'op: 'inv>(
         ),
     ))
     .await;
-    let color = read_rgba(ctx, color_input).await?;
+    let (color, version) = read_rgba_versioned(ctx, color_input).await?;
     let visible_values = usize::try_from(color.width())
         .ok()
         .and_then(|width| width.checked_mul(color.height() as usize))
         .ok_or_else(|| "ray-distance dimensions overflow usize".to_owned())?;
-    let mut raw = Vec::<MaybeUninit<f32>>::with_capacity(cache_values);
+    let mut distances = vec![f32::INFINITY; visible_values];
     ctx.submit(device.barrier(
         SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE),
         DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
     ))
     .await;
-    // The GPU copy writes every byte before the values are read below.
-    unsafe {
-        raw.set_len(cache_values);
-        copy_to_cpu(ctx, device, state.buffer, layout, raw.as_mut_ptr().cast()).await;
-    }
-    // Palace frame metadata is stored as `[height, width]`; the GPU shader's linear
-    // `x + y * stride` layout therefore uses the second dimension as its row stride.
-    let physical_width = metadata.chunk_info(chunk_id).mem_dimensions.raw().y() as usize;
     let visible_width = color.width() as usize;
-    let visible_height = color.height() as usize;
-    if physical_width < visible_width {
-        return Err("ray-distance physical row is narrower than the colour frame".into());
+    for (chunk_id, state) in states {
+        let info = metadata.chunk_info(chunk_id);
+        let mut raw = Vec::<MaybeUninit<f32>>::with_capacity(cache_values);
+        // The GPU copy writes every byte before the values are read below.
+        unsafe {
+            raw.set_len(cache_values);
+            copy_to_cpu(ctx, device, state.buffer, layout, raw.as_mut_ptr().cast()).await;
+        }
+        // Palace stores image vectors internally as `[height, width]`; the D2 accessors expose
+        // those as `.y()` and `.x()` respectively. Each producer chunk has its own padded row,
+        // so stitch only its logical rectangle into the complete transport frame.
+        let physical_width = info.mem_dimensions.x().raw as usize;
+        let logical_width = info.logical_dimensions.x().raw as usize;
+        let logical_height = info.logical_dimensions.y().raw as usize;
+        let row_begin = info.begin.y().raw as usize;
+        let column_begin = info.begin.x().raw as usize;
+        for local_row in 0..logical_height {
+            let source = local_row * physical_width;
+            let destination = (row_begin + local_row) * visible_width + column_begin;
+            for column in 0..logical_width {
+                distances[destination + column] = unsafe { raw[source + column].assume_init() };
+            }
+        }
     }
-    let distances = (0..visible_height)
-        .flat_map(|row| {
-            let start = row * physical_width;
-            raw[start..start + visible_width]
-                .iter()
-                .map(|value| unsafe { value.assume_init() })
-        })
-        .collect::<Vec<f32>>();
     debug_assert_eq!(distances.len(), visible_values);
     // A progressive render may have colour ready while its auxiliary cache is still
     // incomplete. Never turn uninitialized GPU bytes into a transport attachment:
     // retain the established colour frame and emit depth only after full validation.
-    let ray_distance = RayDistanceFrame::new(
-        metadata.dimensions.raw().x(),
-        metadata.dimensions.raw().y(),
-        distances,
-    )?;
-    FrameAttachments::new(color, Some(ray_distance))
+    let ray_distance = RayDistanceFrame::new(color.width(), color.height(), distances)?;
+    Ok(VersionedFrameAttachments {
+        attachments: FrameAttachments::new(color, Some(ray_distance))?,
+        version,
+    })
 }
 
 /// Encodes a CPU-resident [`RgbaFrame`] as a lossless eight-bit RGBA PNG.
@@ -390,6 +450,32 @@ pub fn encode_portable_frame_attachments(
     }
 }
 
+/// Encode only display colour from a paired portable frame.
+///
+/// Depth can be required transiently for occlusion while still being absent from the transport
+/// contract. This avoids formatting and copying a multi-megabyte PFM that the caller will
+/// immediately discard.
+pub fn encode_portable_frame_color(
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+) -> EncodedFrameAttachments {
+    EncodedFrameAttachments {
+        color_png: encode_rgba_png(attachments.width, attachments.height, &attachments.rgba),
+        ray_distance_pfm: None,
+    }
+}
+
+/// Encode the paired depth sidecar only when it belongs to the caller's transport contract.
+pub fn encode_portable_for_transport(
+    attachments: &palace_core::gpu::PortableFrameAttachments,
+    wants_depth: bool,
+) -> EncodedFrameAttachments {
+    if wants_depth {
+        encode_portable_frame_attachments(attachments)
+    } else {
+        encode_portable_frame_color(attachments)
+    }
+}
+
 /// Encodes a first-opacity attachment as a little-endian grayscale PFM sidecar.
 ///
 /// PFM preserves the attachment's `f32` physical ray distances, including the explicit `+∞`
@@ -419,6 +505,13 @@ pub async fn read_rgba<'cref, 'inv: 'cref, 'op: 'inv>(
     ctx: OpaqueTaskContext<'cref, 'inv>,
     input: &'inv ImageOperator<StaticElementType<Vector<D4, u8>>>,
 ) -> Result<RgbaFrame, palace_core::Error> {
+    Ok(read_rgba_versioned(ctx, input).await?.0)
+}
+
+async fn read_rgba_versioned<'cref, 'inv: 'cref, 'op: 'inv>(
+    ctx: OpaqueTaskContext<'cref, 'inv>,
+    input: &'inv ImageOperator<StaticElementType<Vector<D4, u8>>>,
+) -> Result<(RgbaFrame, DataVersionType), palace_core::Error> {
     let m = input.metadata;
 
     if m.dimensions != m.chunk_size.global() {
@@ -427,6 +520,7 @@ pub async fn read_rgba<'cref, 'inv: 'cref, 'op: 'inv>(
 
     let chunk_id = input.metadata.chunk_index(&Vector::fill(0.into()));
     let img = ctx.submit(input.chunks.request(chunk_id)).await;
+    let version = img.version;
 
     let data = img
         .into_iter()
@@ -436,7 +530,10 @@ pub async fn read_rgba<'cref, 'inv: 'cref, 'op: 'inv>(
         })
         .flatten()
         .collect::<Vec<_>>();
-    RgbaFrame::new(m.dimensions.raw().x(), m.dimensions.raw().y(), data)
+    Ok((
+        RgbaFrame::new(m.dimensions.raw().x(), m.dimensions.raw().y(), data)?,
+        version,
+    ))
 }
 
 fn encode_rgba_png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
@@ -531,8 +628,8 @@ pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_attachments, encode_portable_frame_attachments, encode_ray_distance_pfm,
-        encode_rgba_png, FrameAttachments, RayDistanceFrame, RgbaFrame,
+        encode_attachments, encode_portable_frame_attachments, encode_portable_frame_color,
+        encode_ray_distance_pfm, encode_rgba_png, FrameAttachments, RayDistanceFrame, RgbaFrame,
     };
     use std::{
         fs,
@@ -626,6 +723,9 @@ mod tests {
             encode_portable_frame_attachments(&portable),
             encode_attachments(&attachments)
         );
+        let colour_only = encode_portable_frame_color(&portable);
+        assert!(colour_only.color_png().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(colour_only.ray_distance_pfm().is_none());
     }
 
     #[test]

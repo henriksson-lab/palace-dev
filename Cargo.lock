@@ -5918,6 +5918,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "derive_more 1.0.0",
+ "flate2",
  "half",
  "inventory",
  "itertools 0.14.0",

@@ -573,7 +573,6 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
 
         enum StuckState {
             Not,
-            Reported,
             WaitingSince(std::time::Instant),
         }
         let mut stuck_state = StuckState::Not;
@@ -653,7 +652,6 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
                     let stuck_time = match stuck_state {
                         StuckState::Not => Some(std::time::Instant::now()),
                         StuckState::WaitingSince(t) => Some(t),
-                        StuckState::Reported => None,
                     };
                     if let Some(stuck_time) = stuck_time {
                         if stuck_time.elapsed() > STUCK_TIMEOUT {
@@ -686,18 +684,15 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
                                 Path::new("hltaskeventstream.json"),
                             );
 
-                            //eprintln!("Device states:");
-                            //for device in self.data.device_contexts {
-                            //    let buf = device.current_command_buffer.borrow();
-                            //    eprintln!("{}: {:?}", device.id, buf.id());
-                            //    let waiting = device.waiting_command_buffers.borrow();
-                            //    eprintln!("Waiting: {}", waiting.len());
-                            //    for w in waiting.iter() {
-                            //        eprintln!("{}: {:?}", device.id, w.0);
-                            //    }
-                            //}
-                            stuck_state = StuckState::Reported;
-                            self.task_graph.run_sanity_check();
+                            // A renderer used as a long-lived service must not spin forever when
+                            // the requested live set cannot fit its storage budget. There is no
+                            // runnable task and no external completion capable of changing this
+                            // graph after the timeout; let the host discard this runtime and
+                            // either retry with a fresh cache or use another renderer.
+                            return Err(std::io::Error::other(
+                                "Palace executor made no progress for five seconds; the live set may exceed its cache budget",
+                            )
+                            .into());
                         } else {
                             stuck_state = StuckState::WaitingSince(stuck_time);
                         }

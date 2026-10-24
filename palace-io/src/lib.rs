@@ -286,35 +286,47 @@ pub fn open_or_create_lod(
     path: PathBuf,
     hints: Hints,
 ) -> Result<(LODTensorOperator<DDyn, DType>, LodOrigin), Box<dyn std::error::Error>> {
-    Ok(if let Ok(mut vol) = open_lod(path.clone(), hints.clone()) {
-        if hints.rechunk {
-            if let Some(chunk_size) = hints.chunk_size {
-                vol = vol.map(|v| v.map_inner(|v| rechunk(v, chunk_size.clone()).into_dyn()));
-            } else {
-                return Err("rechunk hint is set, but no chunk_size specified".into());
+    let lod_error = match open_lod(path.clone(), hints.clone()) {
+        Ok(mut vol) => {
+            if hints.rechunk {
+                if let Some(chunk_size) = hints.chunk_size {
+                    vol = vol.map(|v| v.map_inner(|v| rechunk(v, chunk_size.clone()).into_dyn()));
+                } else {
+                    return Err("rechunk hint is set, but no chunk_size specified".into());
+                }
             }
+
+            return Ok((vol, LodOrigin::Existing));
         }
-
-        (vol, LodOrigin::Existing)
-    } else {
-        let mut vol = open(path, hints.clone())?.into_dyn();
-
-        if hints.rechunk {
-            if let Some(chunk_size) = hints.chunk_size {
-                vol = vol.map_inner(|v| rechunk(v, chunk_size).into_dyn());
-            } else {
-                return Err("rechunk hint is set, but no chunk_size specified".into());
-            }
+        Err(error) => error,
+    };
+    let mut vol = match open(path.clone(), hints.clone()) {
+        Ok(volume) => volume.into_dyn(),
+        Err(single_error) => {
+            return Err(format!(
+                "could not open {} as an existing LOD ({lod_error}) or a single tensor ({single_error})",
+                path.display()
+            )
+            .into())
         }
+    };
 
-        let steps = hints.lod_downsample_steps.clone().unwrap_or_else(|| {
-            Vector::fill_with_len(DownsampleStep::Synchronized(2.0), vol.dim().n())
-        });
+    if hints.rechunk {
+        if let Some(chunk_size) = hints.chunk_size {
+            vol = vol.map_inner(|v| rechunk(v, chunk_size).into_dyn());
+        } else {
+            return Err("rechunk hint is set, but no chunk_size specified".into());
+        }
+    }
 
-        let vol: LODTensorOperator<DDyn, DType> =
-            palace_core::operators::resample::create_lod(vol, steps);
-        (vol.into(), LodOrigin::Dynamic)
-    })
+    let steps = hints
+        .lod_downsample_steps
+        .clone()
+        .unwrap_or_else(|| Vector::fill_with_len(DownsampleStep::Synchronized(2.0), vol.dim().n()));
+
+    let vol: LODTensorOperator<DDyn, DType> =
+        palace_core::operators::resample::create_lod(vol, steps);
+    Ok((vol.into(), LodOrigin::Dynamic))
 }
 
 #[cfg(test)]

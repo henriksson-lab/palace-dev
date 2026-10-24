@@ -3,8 +3,13 @@
 //! The renderer produces PNG bytes through Palace's normal CPU storage path. It deliberately
 //! has no webview, HTTP, or OME-NGFF policy knowledge; callers own those boundaries.
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
+pub use palace_core::gpu::ProjectedAnnotationPrimitive;
 pub use palace_core::operators::raycaster::Shading;
 pub use palace_core::transfunc::TransFuncOperator;
 use palace_core::{
@@ -17,11 +22,501 @@ use palace_core::{
         self,
         raycaster::{entry_exit_points, raycast, CameraState, CompositingMode, RaycasterConfig},
         rechunk::{rechunk, ChunkSize},
+        slice::{slice_and_squash_embedded, Range},
         sliceviewer::{render_slice, slice_projection_mat, RenderConfig2D},
-        tensor::LODVolumeOperator,
+        tensor::{LODTensorOperator, LODVolumeOperator},
     },
-    runtime::RunTime,
+    runtime::{Deadline, RunTime},
 };
+
+/// A long-lived headless Palace renderer.
+///
+/// Palace's runtime is deliberately stateful: its CPU/GPU allocators, compiled Vulkan pipelines,
+/// feedback tables and progressive raycasting state are caches keyed across calls to
+/// [`RunTime::resolve`]. Constructing a runtime for every HTTP frame throws that work away.
+/// Servers should own one of these per render device/worker for the worker's lifetime.
+///
+/// Opened volume operator graphs are retained by path as well. The source is assumed immutable
+/// while cached; callers which replace a dataset in place must call
+/// [`Self::invalidate_dataset`] before drawing it again.
+pub struct PersistentFrameRenderer {
+    runtime: RunTime,
+    volumes: HashMap<VolumeKey, LODVolumeOperator<StaticElementType<f32>>>,
+    volume_lru: VecDeque<VolumeKey>,
+    max_cached_datasets: usize,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct VolumeKey {
+    root: PathBuf,
+    selection: Option<ScalarVolumeSelection>,
+}
+
+/// Selection of one scalar XYZ volume from an NGFF array with optional channel/time axes.
+/// Axis indices refer to the source array before either scalar axis is removed. The remaining
+/// axes must be raw Z,Y,X order so Palace and ROZT retain one physical camera convention.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ScalarVolumeSelection {
+    /// Caller-owned immutable source identity. A changed revision creates a fresh Palace graph
+    /// even when a registry path is reused in place.
+    pub source_revision: String,
+    pub source_index: u32,
+    pub timepoint: u32,
+    pub channel_axis: Option<u32>,
+    pub time_axis: Option<u32>,
+    pub spatial_axes_xyz: [u32; 3],
+}
+
+/// Serializable-by-construction scalar-channel display state for callers which cannot move a
+/// Palace operator graph across their render-worker boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScalarTransfer {
+    pub window: [f32; 2],
+    pub color_srgb: [u8; 3],
+    pub opacity: f32,
+    pub inverted: bool,
+    /// Multiplier on the reference absorption distance. `1` is Palace's native diagonal/256;
+    /// larger values let light travel farther through the volume.
+    pub opacity_reference_scale: f32,
+}
+
+pub struct PersistentRenderResult {
+    pub attachments: palace_png::FrameAttachments,
+    pub version: palace_core::storage::DataVersionType,
+    pub timings: PersistentRenderTimings,
+}
+
+pub struct PersistentRefineResult {
+    pub version: palace_core::storage::DataVersionType,
+    pub timings: PersistentRenderTimings,
+}
+
+impl PersistentRefineResult {
+    pub fn is_final(&self) -> bool {
+        self.version == palace_core::storage::DataVersionType::Final
+    }
+}
+
+/// Work admitted for one interactive Palace pass. A remote server uses a short budget while the
+/// camera moves and a longer, still interruptible budget after it settles. Depth is read back
+/// only when a consumer actually needs a paired surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressiveFramePolicy {
+    pub frame_duration: Duration,
+    pub read_depth: bool,
+}
+
+impl Default for ProgressiveFramePolicy {
+    fn default() -> Self {
+        Self {
+            frame_duration: Duration::from_millis(10),
+            read_depth: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PersistentRenderTimings {
+    pub source_ms: f64,
+    pub frame_graph_ms: f64,
+    pub resolve_readback_ms: f64,
+    pub source_cache_hit: bool,
+}
+
+impl PersistentRenderResult {
+    pub fn is_final(&self) -> bool {
+        self.version == palace_core::storage::DataVersionType::Final
+    }
+}
+
+impl ScalarTransfer {
+    fn operator(self) -> Result<TransFuncOperator, FrameError> {
+        let [minimum, maximum] = self.window;
+        if !minimum.is_finite()
+            || !maximum.is_finite()
+            || maximum <= minimum
+            || !self.opacity.is_finite()
+            || !(0.0..=1.0).contains(&self.opacity)
+            || !self.opacity_reference_scale.is_finite()
+            || self.opacity_reference_scale <= 0.0
+        {
+            return Err(FrameError::InvalidTransfer);
+        }
+        Ok(TransFuncOperator::gen_normalized(
+            minimum,
+            maximum,
+            256,
+            |position| {
+                let intensity = if self.inverted {
+                    1.0 - position
+                } else {
+                    position
+                };
+                // Palace corrects this table alpha by `step / (diagonal / 256)`. Adjusting the
+                // table's base alpha this way is algebraically equivalent to changing that
+                // reference distance by `opacity_reference_scale`, for every marching step.
+                let alpha =
+                    1.0 - (1.0 - intensity * self.opacity).powf(1.0 / self.opacity_reference_scale);
+                Vector::from([
+                    self.color_srgb[0],
+                    self.color_srgb[1],
+                    self.color_srgb[2],
+                    (alpha * 255.0).round() as u8,
+                ])
+            },
+        ))
+    }
+}
+
+impl PersistentFrameRenderer {
+    /// Create a renderer with Palace-managed CPU and GPU storage budgets.
+    pub fn new(storage_size: usize, gpu_storage_size: u64) -> Result<Self, FrameError> {
+        Self::with_dataset_capacity(storage_size, gpu_storage_size, 32)
+    }
+
+    /// Create a renderer whose retained source graphs are bounded independently of Palace's
+    /// byte-bounded CPU/GPU stores. Graph eviction does not discard Palace storage eagerly;
+    /// storage remains governed by the runtime budgets and may be reused if the source returns.
+    pub fn with_dataset_capacity(
+        storage_size: usize,
+        gpu_storage_size: u64,
+        max_cached_datasets: usize,
+    ) -> Result<Self, FrameError> {
+        Self::with_runtime_config(
+            storage_size,
+            gpu_storage_size,
+            max_cached_datasets,
+            Vec::new(),
+        )
+    }
+
+    /// Create a persistent renderer on an explicit set of Palace Vulkan device indices.
+    ///
+    /// An empty list retains Palace's library default (all compatible devices). A headless server
+    /// normally supplies one index: the operators are scheduled from CPU storage onto the first
+    /// admitted device, so initializing additional devices creates unused per-device allocators
+    /// rather than accelerating a single interactive frame.
+    pub fn with_runtime_config(
+        storage_size: usize,
+        gpu_storage_size: u64,
+        max_cached_datasets: usize,
+        devices: Vec<usize>,
+    ) -> Result<Self, FrameError> {
+        Ok(Self {
+            runtime: RunTime::build()
+                .devices(devices)
+                .finish(storage_size, gpu_storage_size)?,
+            volumes: HashMap::new(),
+            volume_lru: VecDeque::new(),
+            max_cached_datasets: max_cached_datasets.max(1),
+        })
+    }
+
+    /// Render one local dataset while retaining Palace runtime and source state for later frames.
+    pub fn render_local_zarr_with_camera_attachments(
+        &mut self,
+        root: impl AsRef<Path>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+    ) -> Result<palace_png::FrameAttachments, FrameError> {
+        self.render_local_zarr_with_camera_attachments_using(
+            root,
+            frame_size,
+            controls,
+            CameraRenderOptions::default(),
+        )
+    }
+
+    /// The persistent equivalent of
+    /// [`render_local_zarr_with_camera_attachments_using`].
+    pub fn render_local_zarr_with_camera_attachments_using(
+        &mut self,
+        root: impl AsRef<Path>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        options: CameraRenderOptions,
+    ) -> Result<palace_png::FrameAttachments, FrameError> {
+        Ok(self
+            .render_local_zarr_with_camera_attachments_using_versioned(
+                root, frame_size, controls, options,
+            )?
+            .attachments)
+    }
+
+    pub fn render_local_zarr_with_camera_attachments_using_versioned(
+        &mut self,
+        root: impl AsRef<Path>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        options: CameraRenderOptions,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        self.render_local_zarr_with_selection_versioned(root, None, frame_size, controls, options)
+    }
+
+    fn render_local_zarr_with_selection_versioned(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: Option<ScalarVolumeSelection>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        options: CameraRenderOptions,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        self.render_local_zarr_with_selection_versioned_using(
+            root,
+            selection,
+            frame_size,
+            controls,
+            options,
+            ProgressiveFramePolicy::default(),
+        )
+    }
+
+    fn render_local_zarr_with_selection_versioned_using(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: Option<ScalarVolumeSelection>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        options: CameraRenderOptions,
+        policy: ProgressiveFramePolicy,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        let (frame, timings) =
+            self.local_zarr_frame(root, selection, frame_size, controls, options)?;
+        let deadline = Deadline::for_frame_duration(Instant::now(), policy.frame_duration);
+        let mut rendered = render_frame_attachments_with_runtime_versioned(
+            &mut self.runtime,
+            frame,
+            Some(deadline),
+            policy.read_depth,
+        )?;
+        rendered.timings.source_ms = timings.source_ms;
+        rendered.timings.frame_graph_ms = timings.frame_graph_ms;
+        rendered.timings.source_cache_hit = timings.source_cache_hit;
+        Ok(rendered)
+    }
+
+    fn local_zarr_frame(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: Option<ScalarVolumeSelection>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        options: CameraRenderOptions,
+    ) -> Result<
+        (
+            palace_core::operators::tensor::FrameOperator,
+            PersistentRenderTimings,
+        ),
+        FrameError,
+    > {
+        let root = root.as_ref().to_path_buf();
+        let key = VolumeKey { root, selection };
+        let source_started = Instant::now();
+        let source_cache_hit = self.volumes.contains_key(&key);
+        let volume = match self.volumes.get(&key) {
+            Some(volume) => {
+                let volume = volume.clone();
+                self.touch_volume(&key);
+                volume
+            }
+            None => {
+                let volume = match key.selection.as_ref() {
+                    Some(selection) => load_local_zarr_scalar_volume(&key.root, selection)?,
+                    None => load_local_zarr_volume(&key.root)?,
+                };
+                while self.volumes.len() >= self.max_cached_datasets {
+                    let Some(oldest) = self.volume_lru.pop_front() else {
+                        break;
+                    };
+                    self.volumes.remove(&oldest);
+                }
+                self.volumes.insert(key.clone(), volume.clone());
+                self.volume_lru.push_back(key);
+                volume
+            }
+        };
+        let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
+        let frame_started = Instant::now();
+        let frame = render_volume_with_camera_frame_using(volume, frame_size, controls, options)?;
+        let frame_graph_ms = frame_started.elapsed().as_secs_f64() * 1_000.0;
+        Ok((
+            frame,
+            PersistentRenderTimings {
+                source_ms,
+                frame_graph_ms,
+                source_cache_hit,
+                ..PersistentRenderTimings::default()
+            },
+        ))
+    }
+
+    /// Render a scalar volume using the caller's display LUT while preserving Palace's native
+    /// progressive LOD and runtime caches. Volume shading is disabled: this is the semantic match
+    /// for ROZT's ordinary composited image channels, not its separately shaded label surfaces.
+    pub fn render_local_zarr_scalar_channel(
+        &mut self,
+        root: impl AsRef<Path>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfer: ScalarTransfer,
+    ) -> Result<palace_png::FrameAttachments, FrameError> {
+        Ok(self
+            .render_local_zarr_scalar_channel_versioned(root, frame_size, controls, transfer)?
+            .attachments)
+    }
+
+    pub fn render_local_zarr_scalar_channel_versioned(
+        &mut self,
+        root: impl AsRef<Path>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfer: ScalarTransfer,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        self.render_local_zarr_with_selection_versioned(
+            root,
+            None,
+            frame_size,
+            controls,
+            CameraRenderOptions {
+                shading: Shading::None,
+                transfer: transfer.operator()?,
+                lod_coarseness: 1.0,
+            },
+        )
+    }
+
+    pub fn render_local_zarr_scalar_selection_versioned(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: ScalarVolumeSelection,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfer: ScalarTransfer,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        self.render_local_zarr_with_selection_versioned(
+            root,
+            Some(selection),
+            frame_size,
+            controls,
+            CameraRenderOptions {
+                shading: Shading::None,
+                transfer: transfer.operator()?,
+                lod_coarseness: 1.0,
+            },
+        )
+    }
+
+    pub fn render_local_zarr_scalar_selection_versioned_using(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: ScalarVolumeSelection,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfer: ScalarTransfer,
+        policy: ProgressiveFramePolicy,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        self.render_local_zarr_with_selection_versioned_using(
+            root,
+            Some(selection),
+            frame_size,
+            controls,
+            CameraRenderOptions {
+                shading: Shading::None,
+                transfer: transfer.operator()?,
+                lod_coarseness: 1.0,
+            },
+            policy,
+        )
+    }
+
+    /// Render projected vector annotations in Palace's Vulkan graph before frame rechunk/readback.
+    /// The annotation pass consumes the raycaster's private GPU depth buffers directly; callers
+    /// need CPU depth only for an explicit sidecar or for overlay kinds not represented here.
+    pub fn render_local_zarr_scalar_selection_with_annotations_versioned_using(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: ScalarVolumeSelection,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfer: ScalarTransfer,
+        annotations: &[palace_core::gpu::ProjectedAnnotationPrimitive],
+        policy: ProgressiveFramePolicy,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        let (raycast, timings) = self.local_zarr_frame(
+            root,
+            Some(selection),
+            frame_size,
+            controls,
+            CameraRenderOptions {
+                shading: Shading::None,
+                transfer: transfer.operator()?,
+                lod_coarseness: 1.0,
+            },
+        )?;
+        let colour = palace_core::operators::annotation_composite::composite_raycast_annotations(
+            raycast.clone(),
+            annotations,
+        )?;
+        let deadline = Deadline::for_frame_duration(Instant::now(), policy.frame_duration);
+        let mut rendered = render_frame_pair_with_runtime_versioned(
+            &mut self.runtime,
+            colour,
+            raycast,
+            Some(deadline),
+            policy.read_depth,
+        )?;
+        rendered.timings.source_ms = timings.source_ms;
+        rendered.timings.frame_graph_ms = timings.frame_graph_ms;
+        rendered.timings.source_cache_hit = timings.source_cache_hit;
+        Ok(rendered)
+    }
+
+    /// Advance one bounded Palace pass without copying colour or depth back to the CPU.
+    pub fn refine_local_zarr_scalar_selection_versioned(
+        &mut self,
+        root: impl AsRef<Path>,
+        selection: ScalarVolumeSelection,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfer: ScalarTransfer,
+        frame_duration: Duration,
+    ) -> Result<PersistentRefineResult, FrameError> {
+        let (frame, mut timings) = self.local_zarr_frame(
+            root,
+            Some(selection),
+            frame_size,
+            controls,
+            CameraRenderOptions {
+                shading: Shading::None,
+                transfer: transfer.operator()?,
+                lod_coarseness: 1.0,
+            },
+        )?;
+        let deadline = Deadline::for_frame_duration(Instant::now(), frame_duration);
+        let resolve_started = Instant::now();
+        let version = resolve_frame_gpu_with_runtime(&mut self.runtime, frame, Some(deadline))?;
+        timings.resolve_readback_ms = resolve_started.elapsed().as_secs_f64() * 1_000.0;
+        Ok(PersistentRefineResult { version, timings })
+    }
+
+    /// Forget an operator graph after its backing dataset has changed.
+    pub fn invalidate_dataset(&mut self, root: impl AsRef<Path>) -> bool {
+        let root = root.as_ref();
+        self.volume_lru.retain(|candidate| candidate.root != root);
+        let before = self.volumes.len();
+        self.volumes.retain(|key, _| key.root != root);
+        self.volumes.len() != before
+    }
+
+    pub fn cached_dataset_count(&self) -> usize {
+        self.volumes.len()
+    }
+
+    fn touch_volume(&mut self, key: &VolumeKey) {
+        self.volume_lru.retain(|candidate| candidate != key);
+        self.volume_lru.push_back(key.clone());
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameSize {
@@ -149,6 +644,8 @@ pub enum FrameError {
         orbit_delta: [i32; 2],
         zoom: f32,
     },
+    InvalidTransfer,
+    InvalidSelection(String),
     Palace(palace_core::Error),
 }
 
@@ -170,6 +667,11 @@ impl std::fmt::Display for FrameError {
                 formatter,
                 "camera controls must use a finite zoom in 0.25..=4.0 and orbit deltas within ±10000, got orbit={orbit_delta:?}, zoom={zoom}"
             ),
+            Self::InvalidTransfer => write!(
+                formatter,
+                "scalar transfer requires a finite increasing window and opacity in 0..=1"
+            ),
+            Self::InvalidSelection(message) => write!(formatter, "invalid scalar volume selection: {message}"),
             Self::Palace(error) => write!(formatter, "Palace frame rendering failed: {error}"),
         }
     }
@@ -553,6 +1055,92 @@ fn load_local_zarr_volume(
     .unwrap()
     .try_into()
     .map_err(|error| FrameError::Palace(Box::new(error)))?;
+    Ok(volume)
+}
+
+fn load_local_zarr_scalar_volume(
+    root: impl AsRef<Path>,
+    selection: &ScalarVolumeSelection,
+) -> Result<LODVolumeOperator<StaticElementType<f32>>, FrameError> {
+    if selection.channel_axis.is_none() && selection.source_index != 0 {
+        return Err(FrameError::InvalidSelection(
+            "a source without a channel axis only has channel zero".into(),
+        ));
+    }
+    if selection.time_axis.is_none() && selection.timepoint != 0 {
+        return Err(FrameError::InvalidSelection(
+            "a source without a time axis only has timepoint zero".into(),
+        ));
+    }
+    if selection.channel_axis.is_some() && selection.channel_axis == selection.time_axis {
+        return Err(FrameError::InvalidSelection(
+            "channel and time axes must differ".into(),
+        ));
+    }
+
+    let chunk_size_hint = palace_core::vec::Vector::fill_with_len(ChunkSize::Fixed(128.into()), 3);
+    let dynamic = palace_io::open_or_create_lod(
+        root.as_ref().to_path_buf(),
+        palace_io::Hints::new().chunk_size(chunk_size_hint),
+    )?
+    .0;
+    let mut sliced = Vec::with_capacity(dynamic.levels.len());
+    for level in dynamic.levels {
+        let dimension_count = level.inner.metadata.dimensions.len();
+        let scalar_axes = [selection.channel_axis, selection.time_axis]
+            .into_iter()
+            .flatten()
+            .map(|axis| axis as usize)
+            .collect::<Vec<_>>();
+        if scalar_axes.iter().any(|&axis| axis >= dimension_count) {
+            return Err(FrameError::InvalidSelection(format!(
+                "axis lies outside {dimension_count}-dimensional source"
+            )));
+        }
+        let remaining = (0..dimension_count)
+            .filter(|axis| !scalar_axes.contains(axis))
+            .map(|axis| axis as u32)
+            .collect::<Vec<_>>();
+        let expected = [
+            selection.spatial_axes_xyz[2],
+            selection.spatial_axes_xyz[1],
+            selection.spatial_axes_xyz[0],
+        ];
+        if remaining.as_slice() != expected {
+            return Err(FrameError::InvalidSelection(format!(
+                "remaining source axes {remaining:?} are not raw Z,Y,X {expected:?}"
+            )));
+        }
+        let ranges = (0..dimension_count)
+            .map(|axis| {
+                if selection.channel_axis == Some(axis as u32) {
+                    Range::Scalar(selection.source_index)
+                } else if selection.time_axis == Some(axis as u32) {
+                    Range::Scalar(selection.timepoint)
+                } else {
+                    Range::Full
+                }
+            })
+            .collect::<Vec<_>>();
+        sliced.push(slice_and_squash_embedded(
+            level,
+            palace_core::vec::Vector::new(ranges),
+        )?);
+    }
+    let volume = LODTensorOperator { levels: sliced }
+        .map(|level| {
+            level.map_inner(|tensor| {
+                jit(tensor.into())
+                    .cast(ScalarType::F32.into())
+                    .unwrap()
+                    .compile()
+                    .unwrap()
+            })
+        })
+        .try_into_static()
+        .ok_or_else(|| FrameError::InvalidSelection("selection did not produce XYZ".into()))?
+        .try_into()
+        .map_err(|error| FrameError::Palace(Box::new(error)))?;
     Ok(volume)
 }
 
@@ -952,15 +1540,75 @@ fn render_frame_attachments(
     frame: palace_core::operators::tensor::FrameOperator,
 ) -> Result<palace_png::FrameAttachments, FrameError> {
     let mut runtime = RunTime::build().finish(512 * 1024 * 1024, 512 * 1024 * 1024)?;
-    let raycast_frame = frame;
-    let frame = rechunk(raycast_frame.clone(), Vector::fill(ChunkSize::Full));
+    render_frame_attachments_with_runtime(&mut runtime, frame)
+}
+
+fn render_frame_attachments_with_runtime(
+    runtime: &mut RunTime,
+    frame: palace_core::operators::tensor::FrameOperator,
+) -> Result<palace_png::FrameAttachments, FrameError> {
+    Ok(render_frame_attachments_with_runtime_versioned(runtime, frame, None, true)?.attachments)
+}
+
+fn render_frame_attachments_with_runtime_versioned(
+    runtime: &mut RunTime,
+    frame: palace_core::operators::tensor::FrameOperator,
+    deadline: Option<Deadline>,
+    read_depth: bool,
+) -> Result<PersistentRenderResult, FrameError> {
+    render_frame_pair_with_runtime_versioned(runtime, frame.clone(), frame, deadline, read_depth)
+}
+
+fn render_frame_pair_with_runtime_versioned(
+    runtime: &mut RunTime,
+    colour_frame: palace_core::operators::tensor::FrameOperator,
+    raycast_frame: palace_core::operators::tensor::FrameOperator,
+    deadline: Option<Deadline>,
+    read_depth: bool,
+) -> Result<PersistentRenderResult, FrameError> {
+    let frame = rechunk(colour_frame, Vector::fill(ChunkSize::Full));
     let frame_ref = &frame;
     let raycast_ref = &raycast_frame;
 
-    runtime
-        .resolve(None, false, |ctx, _| {
-            async move { palace_png::read_raycast_attachments(ctx, frame_ref, raycast_ref).await }
+    let resolve_started = Instant::now();
+    let versioned = if read_depth {
+        runtime
+            .resolve(deadline, false, |ctx, _| {
+                async move {
+                    palace_png::read_raycast_attachments_versioned(ctx, frame_ref, raycast_ref)
+                        .await
+                }
                 .into()
+            })
+            .map_err(FrameError::from)?
+    } else {
+        runtime
+            .resolve(deadline, false, |ctx, _| {
+                async move { palace_png::read_colour_attachments_versioned(ctx, frame_ref).await }
+                    .into()
+            })
+            .map_err(FrameError::from)?
+    };
+    Ok(PersistentRenderResult {
+        attachments: versioned.attachments,
+        version: versioned.version,
+        timings: PersistentRenderTimings {
+            resolve_readback_ms: resolve_started.elapsed().as_secs_f64() * 1_000.0,
+            ..PersistentRenderTimings::default()
+        },
+    })
+}
+
+fn resolve_frame_gpu_with_runtime(
+    runtime: &mut RunTime,
+    frame: palace_core::operators::tensor::FrameOperator,
+    deadline: Option<Deadline>,
+) -> Result<palace_core::storage::DataVersionType, FrameError> {
+    let frame = rechunk(frame, Vector::fill(ChunkSize::Full));
+    let frame_ref = &frame;
+    runtime
+        .resolve(deadline, false, |ctx, _| {
+            async move { palace_png::resolve_gpu_version(ctx, frame_ref).await }.into()
         })
         .map_err(FrameError::from)
 }
@@ -1252,6 +1900,21 @@ mod tests {
                 .any(|distance| distance.is_finite()),
             "the opaque synthetic ball must produce at least one first-opacity distance"
         );
+    }
+
+    #[test]
+    fn attachment_readback_stitches_multiple_raycaster_chunks() {
+        // The raycaster uses 512×512 output chunks. A pane just wider than one chunk exercises
+        // the edge chunk without making this Vulkan regression expensive.
+        let size = FrameSize::new(520, 8).unwrap();
+        let attachments = render_synthetic_attachments(16, size).unwrap();
+        assert_eq!(
+            (attachments.color().width(), attachments.color().height()),
+            (520, 8)
+        );
+        let depth = attachments.ray_distance().expect("paired depth");
+        assert_eq!((depth.width(), depth.height()), (520, 8));
+        assert_eq!(depth.distances().len(), 520 * 8);
     }
 
     /// The geometry-only camera must be the *same* camera the file-opening path fits, or the

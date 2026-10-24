@@ -33,17 +33,27 @@ use palace_core::{
 use zarrs::{
     array::{codec::ZstdCodec, Array, ArrayBuilder, ArrayError, DataType, FillValue},
     filesystem::FilesystemStore,
-    node::{Node, NodeMetadata, NodePath},
+    group::Group,
+    node::{Node, NodePath},
     storage::{ListableStorageTraits, ReadableStorageTraits, WritableStorageTraits},
 };
 
 const SPACING_KEY: &str = "spacing_us";
 
-/// Minimal NGFF 0.3/0.4 discovery model. Palace deliberately keeps this narrower than a full
-/// OME-NGFF scene model: it only needs the declared pyramid paths and physical per-level scale
-/// to select source arrays without guessing from hierarchy names.
+/// Minimal NGFF pyramid discovery model. NGFF 0.3/0.4 put `multiscales` directly in the root
+/// attributes, while NGFF 0.5 nests it below `ome`. Palace deliberately keeps this narrower than
+/// a full OME-NGFF scene model: it only needs the declared pyramid paths and physical per-level
+/// scale to select source arrays without guessing from hierarchy names.
 #[derive(Deserialize)]
 struct NgffAttributes {
+    #[serde(default)]
+    multiscales: Vec<NgffMultiscale>,
+    #[serde(default)]
+    ome: Option<NgffOmeAttributes>,
+}
+
+#[derive(Deserialize)]
+struct NgffOmeAttributes {
     #[serde(default)]
     multiscales: Vec<NgffMultiscale>,
 }
@@ -174,12 +184,12 @@ pub fn open_lod(
     level_prefix: String,
 ) -> Result<LODTensorOperator<DDyn, DType>, Error> {
     let store = open_storage_for_read(&path)?;
-    let mut leafs = Vec::new();
-    // A valid Palace single-array store has metadata only at `/array`, not necessarily at the
-    // root. Return that ordinary discovery failure so `palace_io::open_or_create_lod` can fall
-    // back to its single-array path instead of aborting the process.
-    let root = Node::open(&store, "/")?;
-    if let Some(datasets) = ngff_datasets(root.metadata()) {
+    // NGFF stores often contain auxiliary non-Zarr directories alongside their declared arrays.
+    // Opening a recursive `Node` first makes one such directory invalidate an otherwise valid
+    // pyramid. Read the root group metadata alone and follow its explicit dataset paths; recurse
+    // only for Palace's legacy prefix discovery when there is no NGFF declaration.
+    let group = Group::open(Arc::clone(&store), "/")?;
+    if let Some(datasets) = ngff_datasets_from_attributes(group.attributes()) {
         let mut levels = Vec::with_capacity(datasets.len());
         for dataset in datasets {
             let location = ngff_array_location(&dataset.path)?;
@@ -196,6 +206,11 @@ pub fn open_lod(
         }
         return sort_lod_levels(levels);
     }
+    let mut leafs = Vec::new();
+    // A valid Palace single-array store has metadata only at `/array`, not necessarily at the
+    // root. Return that ordinary discovery failure so `palace_io::open_or_create_lod` can fall
+    // back to its single-array path instead of aborting the process.
+    let root = Node::open(&store, "/")?;
     collect_leafs(&root, &mut leafs);
     let level_array_keys = leafs
         .into_iter()
@@ -232,17 +247,17 @@ fn sort_lod_levels(
     Ok(LODTensorOperator { levels })
 }
 
-fn ngff_datasets(metadata: &NodeMetadata) -> Option<Vec<NgffDataset>> {
-    let attributes = match metadata {
-        NodeMetadata::Group(group) => match group {
-            zarrs::metadata::GroupMetadata::V3(group) => &group.attributes,
-            zarrs::metadata::GroupMetadata::V2(group) => &group.attributes,
-        },
-        NodeMetadata::Array(_) => return None,
-    };
+fn ngff_datasets_from_attributes(
+    attributes: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<NgffDataset>> {
     let attributes = serde_json::Value::Object(attributes.clone());
     let ngff: NgffAttributes = serde_json::from_value(attributes).ok()?;
-    ngff.multiscales
+    let multiscales = if ngff.multiscales.is_empty() {
+        ngff.ome.map_or_else(Vec::new, |ome| ome.multiscales)
+    } else {
+        ngff.multiscales
+    };
+    multiscales
         .into_iter()
         .find_map(|multiscale| (!multiscale.datasets.is_empty()).then_some(multiscale.datasets))
 }
@@ -738,6 +753,38 @@ mod tests {
         assert_eq!(lod.levels[1].embedding_data.spacing[1], 0.52);
         assert_eq!(lod.levels[2].embedding_data.spacing[0], 0.58);
         assert_eq!(lod.levels[2].embedding_data.spacing[2], 1.04);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ngff_05_nested_ome_pyramid_paths_and_scales_are_discovered() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("palace-zarr-ngff-05-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"ome":{"version":"0.5","multiscales":[{"axes":[{"name":"z","type":"space"},{"name":"y","type":"space"},{"name":"x","type":"space"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[2.0,1.0,1.0]}]},{"path":"1","coordinateTransformations":[{"type":"scale","scale":[4.0,2.0,2.0]}]}]}]}}}"#,
+        )
+        .unwrap();
+        for level in ["0", "1"] {
+            let directory = root.join(level);
+            fs::create_dir(&directory).unwrap();
+            fs::write(
+                directory.join("zarr.json"),
+                r#"{"zarr_format":3,"node_type":"array","shape":[8,8,8],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,8,8]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}}"#,
+            )
+            .unwrap();
+        }
+
+        let lod = open_lod(root.clone(), "/level".into()).unwrap();
+        assert_eq!(lod.levels.len(), 2);
+        assert_eq!(lod.levels[0].embedding_data.spacing[0], 2.0);
+        assert_eq!(lod.levels[0].embedding_data.spacing[1], 1.0);
+        assert_eq!(lod.levels[1].embedding_data.spacing[0], 4.0);
+        assert_eq!(lod.levels[1].embedding_data.spacing[2], 2.0);
         fs::remove_dir_all(root).unwrap();
     }
 }

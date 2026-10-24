@@ -452,6 +452,7 @@ pub struct PortableDvrSceneChannel {
     scalar_encoding: PortableScalarEncoding,
     render_mode: PortableDvrChannelMode,
     isosurface_value: f32,
+    chunk_range_skipping: bool,
     /// Inverse proper instance placement, mapping scene physical points into
     /// the volume's authored physical box. Source pages remain unchanged.
     scene_to_source: [[f32; 4]; 3],
@@ -523,6 +524,7 @@ impl PortableDvrSceneChannel {
             scalar_encoding: PortableScalarEncoding::Unsigned,
             render_mode: PortableDvrChannelMode::Volume,
             isosurface_value: 0.0,
+            chunk_range_skipping: false,
             scene_to_source: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
         }
     }
@@ -540,6 +542,7 @@ impl PortableDvrSceneChannel {
             scalar_encoding: PortableScalarEncoding::Unsigned,
             render_mode: PortableDvrChannelMode::Volume,
             isosurface_value: 0.0,
+            chunk_range_skipping: false,
             scene_to_source: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
         }
     }
@@ -601,6 +604,11 @@ impl PortableDvrSceneChannel {
     ) -> Self {
         self.render_mode = render_mode;
         self.isosurface_value = isosurface_value;
+        self
+    }
+
+    pub fn with_chunk_range_skipping(mut self, enabled: bool) -> Self {
+        self.chunk_range_skipping = enabled;
         self
     }
 
@@ -1002,7 +1010,12 @@ impl PortableDvrSceneFrameInput {
                     counts[1],
                     counts[2],
                     channel.scalar_encoding as u32,
-                    channel.render_mode as u32,
+                    channel.render_mode as u32
+                        | if channel.chunk_range_skipping {
+                            0x100
+                        } else {
+                            0
+                        },
                     channel.isosurface_value.to_bits(),
                     channel
                         .transfer()
@@ -2492,6 +2505,15 @@ impl PortableTensorPage {
     pub fn words(&self) -> &[u32] {
         &self.words
     }
+
+    /// Whether two page handles share the same immutable host allocation.
+    ///
+    /// Portable backends use this as a process-local upload-cache identity. Owner tags alone are
+    /// insufficient because a later residency generation may deliberately reuse an owner for
+    /// different words; pointer identity stays valid because cache entries retain a page clone.
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.words, &other.words)
+    }
     pub fn into_words(self) -> Vec<u32> {
         std::sync::Arc::try_unwrap(self.words).unwrap_or_else(|words| (*words).clone())
     }
@@ -3132,6 +3154,21 @@ impl PortableAnnotationCompositeInput {
         &self.primitives
     }
 
+    /// Conservative number of pixel/primitive coverage tests for bounded CPU rasterization.
+    /// This counts clipped primitive bounding boxes, not frame pixels times every primitive, so a
+    /// caller can keep sparse overlays on the CPU without risking a pathological full-screen
+    /// triangle packet.
+    pub fn estimated_raster_work(&self) -> usize {
+        self.primitives
+            .iter()
+            .filter_map(|primitive| {
+                Self::coverage_bounds(*primitive, self.frame.width, self.frame.height)
+            })
+            .fold(0_usize, |total, [x0, y0, x1, y1]| {
+                total.saturating_add((x1 - x0).saturating_mul(y1 - y0))
+            })
+    }
+
     /// CPU oracle for the pass.
     ///
     /// For each pixel, a primitive contributes when it covers the integer pixel coordinate and
@@ -3144,38 +3181,46 @@ impl PortableAnnotationCompositeInput {
     pub fn composite_cpu(&self) -> Option<PortableFrameAttachments> {
         let width = usize::try_from(self.frame.width).ok()?;
         let height = usize::try_from(self.frame.height).ok()?;
-        let mut rgba = self.frame.rgba.clone();
-        for y in 0..height {
-            for x in 0..width {
-                let pixel = y.checked_mul(width)?.checked_add(x)?;
-                let limit = *self.frame.first_opacity_distance.get(pixel)?;
-                let mut winner: Option<AnnotationCoverage> = None;
-                for primitive in &self.primitives {
+        let mut winners = vec![None::<AnnotationCoverage>; width.checked_mul(height)?];
+        // Rasterize only each primitive's clipped screen-space bounds. Strictly-nearer replacement
+        // preserves declaration order for exact depth ties, matching the shader and old oracle.
+        for primitive in &self.primitives {
+            let Some([x0, y0, x1, y1]) =
+                Self::coverage_bounds(*primitive, self.frame.width, self.frame.height)
+            else {
+                continue;
+            };
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let pixel = y.checked_mul(width)?.checked_add(x)?;
                     let Some(coverage) = Self::coverage(*primitive, [x as f32, y as f32]) else {
                         continue;
                     };
-                    if coverage.distance > limit {
+                    if coverage.distance > *self.frame.first_opacity_distance.get(pixel)? {
                         continue;
                     }
-                    if winner.is_none_or(|best| coverage.distance < best.distance) {
-                        winner = Some(coverage);
+                    if winners[pixel].is_none_or(|best| coverage.distance < best.distance) {
+                        winners[pixel] = Some(coverage);
                     }
                 }
-                if let Some(winner) = winner {
-                    let bytes = rgba.get_mut(pixel * 4..pixel * 4 + 4)?;
-                    let alpha = winner.opacity;
-                    // Attachments use straight sRGB RGBA. Preserve volume depth and blend
-                    // the nearest visible annotation over the existing volume color.
-                    let dst_alpha = f32::from(bytes[3]) / 255.0;
-                    let out_alpha = alpha + dst_alpha * (1.0 - alpha);
-                    for i in 0..3 {
-                        bytes[i] = ((f32::from(winner.color_srgb[i]) * alpha
-                            + f32::from(bytes[i]) * dst_alpha * (1.0 - alpha))
-                            / out_alpha)
-                            .round() as u8;
-                    }
-                    bytes[3] = (out_alpha * 255.0).round() as u8;
+            }
+        }
+        let mut rgba = self.frame.rgba.clone();
+        for (pixel, winner) in winners.into_iter().enumerate() {
+            if let Some(winner) = winner {
+                let bytes = rgba.get_mut(pixel * 4..pixel * 4 + 4)?;
+                let alpha = winner.opacity;
+                // Attachments use straight sRGB RGBA. Preserve volume depth and blend
+                // the nearest visible annotation over the existing volume color.
+                let dst_alpha = f32::from(bytes[3]) / 255.0;
+                let out_alpha = alpha + dst_alpha * (1.0 - alpha);
+                for i in 0..3 {
+                    bytes[i] = ((f32::from(winner.color_srgb[i]) * alpha
+                        + f32::from(bytes[i]) * dst_alpha * (1.0 - alpha))
+                        / out_alpha)
+                        .round() as u8;
                 }
+                bytes[3] = (out_alpha * 255.0).round() as u8;
             }
         }
         PortableFrameAttachments::new(
@@ -3244,6 +3289,57 @@ impl PortableAnnotationCompositeInput {
                 hit(a[2] + b_weight * (b[2] - a[2]) + c_weight * (c[2] - a[2]))
             }
         }
+    }
+
+    fn coverage_bounds(
+        primitive: ProjectedAnnotationPrimitive,
+        width: u32,
+        height: u32,
+    ) -> Option<[usize; 4]> {
+        let [a, b, c] = primitive.vertices();
+        let vertices = [a, b, c];
+        let vertex_count = match primitive.kind() {
+            ProjectedPrimitiveKind::Point => 1,
+            ProjectedPrimitiveKind::Segment => 2,
+            ProjectedPrimitiveKind::Triangle => 3,
+        };
+        let vertices = &vertices[..vertex_count];
+        let padding = match primitive.kind() {
+            ProjectedPrimitiveKind::Point | ProjectedPrimitiveKind::Segment => primitive.radius(),
+            ProjectedPrimitiveKind::Triangle => 0.0,
+        };
+        let minimum_x = vertices
+            .iter()
+            .map(|vertex| vertex[0])
+            .fold(f32::INFINITY, f32::min)
+            - padding;
+        let minimum_y = vertices
+            .iter()
+            .map(|vertex| vertex[1])
+            .fold(f32::INFINITY, f32::min)
+            - padding;
+        let maximum_x = vertices
+            .iter()
+            .map(|vertex| vertex[0])
+            .fold(f32::NEG_INFINITY, f32::max)
+            + padding;
+        let maximum_y = vertices
+            .iter()
+            .map(|vertex| vertex[1])
+            .fold(f32::NEG_INFINITY, f32::max)
+            + padding;
+        if !minimum_x.is_finite()
+            || !minimum_y.is_finite()
+            || !maximum_x.is_finite()
+            || !maximum_y.is_finite()
+        {
+            return None;
+        }
+        let x0 = minimum_x.floor().clamp(0.0, width as f32) as usize;
+        let y0 = minimum_y.floor().clamp(0.0, height as f32) as usize;
+        let x1 = (maximum_x.ceil() + 1.0).clamp(0.0, width as f32) as usize;
+        let y1 = (maximum_y.ceil() + 1.0).clamp(0.0, height as f32) as usize;
+        (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
     }
 
     /// Serialize the admitted pass for a fixed-binding backend.
@@ -3690,6 +3786,12 @@ pub enum PortablePageTableInsert {
 pub struct PortablePageTable {
     keys: Vec<u32>,
     locations: Vec<u32>,
+    /// Decoded scalar bounds for each resident chunk. They share the key-table slot so the
+    /// shader can reject isosurface samples from chunks that provably cannot cross the selected
+    /// value without touching the (much larger) scalar pages. An unset range is conservative:
+    /// it disables the optimization rather than classifying the chunk as empty.
+    range_minimum: Vec<u32>,
+    range_maximum: Vec<u32>,
     max_probes: usize,
 }
 
@@ -3700,6 +3802,8 @@ impl PortablePageTable {
         (capacity != 0 && max_probes != 0).then(|| Self {
             keys: vec![Self::EMPTY; capacity],
             locations: vec![0; capacity],
+            range_minimum: vec![f32::INFINITY.to_bits(); capacity],
+            range_maximum: vec![f32::NEG_INFINITY.to_bits(); capacity],
             max_probes,
         })
     }
@@ -3715,6 +3819,8 @@ impl PortablePageTable {
     pub fn clear(&mut self) {
         self.keys.fill(Self::EMPTY);
         self.locations.fill(0);
+        self.range_minimum.fill(f32::INFINITY.to_bits());
+        self.range_maximum.fill(f32::NEG_INFINITY.to_bits());
     }
 
     pub fn insert(
@@ -3747,6 +3853,51 @@ impl PortablePageTable {
             let slot = (first + probe) % capacity;
             if self.keys[slot] == key.packed() {
                 return Some(PortablePageLocation::from_packed(self.locations[slot]));
+            }
+            if self.keys[slot] == Self::EMPTY {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Attach a finite decoded scalar range to an already resident chunk.
+    pub fn set_scalar_range(
+        &mut self,
+        key: PortableFeedbackKey,
+        minimum: f32,
+        maximum: f32,
+    ) -> Option<()> {
+        if !minimum.is_finite() || !maximum.is_finite() || minimum > maximum {
+            return None;
+        }
+        let capacity = self.keys.len();
+        let first = feedback_hash(key.packed()) as usize % capacity;
+        for probe in 0..self.max_probes.min(capacity) {
+            let slot = (first + probe) % capacity;
+            if self.keys[slot] == key.packed() {
+                self.range_minimum[slot] = minimum.to_bits();
+                self.range_maximum[slot] = maximum.to_bits();
+                return Some(());
+            }
+            if self.keys[slot] == Self::EMPTY {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn scalar_range(&self, key: PortableFeedbackKey) -> Option<[f32; 2]> {
+        let capacity = self.keys.len();
+        let first = feedback_hash(key.packed()) as usize % capacity;
+        for probe in 0..self.max_probes.min(capacity) {
+            let slot = (first + probe) % capacity;
+            if self.keys[slot] == key.packed() {
+                let range = [
+                    f32::from_bits(self.range_minimum[slot]),
+                    f32::from_bits(self.range_maximum[slot]),
+                ];
+                return (range[0].is_finite() && range[1].is_finite()).then_some(range);
             }
             if self.keys[slot] == Self::EMPTY {
                 return None;
@@ -3790,14 +3941,16 @@ impl PortablePageTable {
         Some(())
     }
 
-    /// Fixed storage-buffer layout: every key, then every packed location. Capacity and probe
-    /// count travel in the caller's uniform, not in the buffer, so the shader never derives a
-    /// bound from data it is about to index with.
+    /// Fixed storage-buffer layout: every key, packed location, decoded minimum and decoded
+    /// maximum. Capacity and probe count travel in the caller's uniform, not in the buffer, so
+    /// the shader never derives a bound from data it is about to index with.
     pub fn words(&self) -> Vec<u32> {
         self.keys
             .iter()
             .copied()
             .chain(self.locations.iter().copied())
+            .chain(self.range_minimum.iter().copied())
+            .chain(self.range_maximum.iter().copied())
             .collect()
     }
 }
@@ -3972,6 +4125,40 @@ impl PortableResidencyLoop {
     /// The chunks planned so far, in ascending chunk-index order.
     pub fn demanded(&self) -> &[u32] {
         &self.demanded
+    }
+
+    /// Start from an exact recently packed plan. The first feedback pass validates whether it is
+    /// still the visible working set; callers must reset and retry if adding new demand would
+    /// exceed the page bound, because cache history may never change renderer correctness.
+    pub fn seed_plan(&mut self, plan: &PortableChunkPlan) -> Option<()> {
+        if plan.level != self.level || plan.grid != self.grid {
+            return None;
+        }
+        let expected_owners = (0..plan.page_owners.len())
+            .map(|index| self.owner_base.checked_add(index as u64))
+            .collect::<Option<Vec<_>>>()?;
+        if plan.page_owners != expected_owners {
+            return None;
+        }
+        self.demanded = plan.chunks.iter().map(|chunk| chunk.chunk_index).collect();
+        self.plan = plan.clone();
+        self.table = PortablePageTable::from_plan(plan, self.page_capacity, self.page_probes)?;
+        self.iterations = 0;
+        Some(())
+    }
+
+    pub fn reset(&mut self) {
+        let PortableChunkPlanOutcome::Planned(plan) =
+            PortableChunkPlan::from_demand(self.level, self.grid, [], self.owner_base)
+                .expect("the loop's empty plan remains valid")
+        else {
+            unreachable!("an empty plan cannot exceed the page bound")
+        };
+        self.demanded.clear();
+        self.table = PortablePageTable::from_plan(&plan, self.page_capacity, self.page_probes)
+            .expect("the loop's empty table remains valid");
+        self.plan = plan;
+        self.iterations = 0;
     }
 
     pub const fn plan(&self) -> &PortableChunkPlan {
@@ -5027,7 +5214,7 @@ mod tests {
             );
         }
         assert_eq!(table.lookup(PortableFeedbackKey::new(6, 0).unwrap()), None);
-        assert_eq!(table.words().len(), 64);
+        assert_eq!(table.words().len(), 128);
         // A capacity that cannot hold the plan must fail loudly: a dropped entry would make the
         // renderer re-request a chunk that is in fact resident, forever.
         assert_eq!(PortablePageTable::from_plan(&plan, 4, 2), None);
@@ -5976,6 +6163,28 @@ fn channel_scalar(first:u32, count:u32, linear:u32)->u32 {
 // chunk's clipped logical extent, and the page-table ordinal is plan-relative so the channel's own
 // first page is added back. A miss contributes nothing to this pass and records its key.
 struct ResidentScalar { present:bool, value:u32 };
+struct ResidentRange { present:bool, minimum:f32, maximum:f32 };
+fn resident_range(base:u32, voxel:vec3u)->ResidentRange {
+  let shape=vec3u(scene_word(base+16u), scene_word(base+17u), scene_word(base+18u));
+  let level=scene_word(base+19u);
+  let counts=vec3u(scene_word(base+20u), scene_word(base+21u), scene_word(base+22u));
+  let coordinate=voxel/shape;
+  let chunk_index=coordinate.x + counts.x*(coordinate.y + counts.y*coordinate.z);
+  let key=(level << LOCATION_WORD_BITS) | chunk_index;
+  let slot_base=feedback_hash(key) % p.page_capacity;
+  let probes=min(p.page_probes, p.page_capacity);
+  for(var probe=0u; probe<probes; probe=probe+1u) {
+    let slot=(slot_base+probe) % p.page_capacity;
+    let entry=page_table_word(slot);
+    if(entry==key) {
+      let minimum=bitcast<f32>(page_table_word(2u*p.page_capacity+slot));
+      let maximum=bitcast<f32>(page_table_word(3u*p.page_capacity+slot));
+      return ResidentRange(minimum<=maximum,minimum,maximum);
+    }
+    if(entry==EMPTY) { break; }
+  }
+  return ResidentRange(false,0.0,0.0);
+}
 fn resident_scalar(base:u32, first:u32, voxel:vec3u, dims:vec3u)->ResidentScalar {
   let shape=vec3u(scene_word(base+16u), scene_word(base+17u), scene_word(base+18u));
   let level=scene_word(base+19u);
@@ -6073,9 +6282,39 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
           let packed=metadata[metadata[1u]+lut_offset+index];
           var alpha=step_corrected_alpha(byte(packed,24u),step_size/bitcast<f32>(p.opacity_reference_bits));
           var shade=1.0;
-          if(scene_word(base+24u)==1u) {
+          if((scene_word(base+24u)&0xffu)==1u) {
             let iso=bitcast<f32>(scene_word(base+25u));
             let previous=select(0.0,previous_values[channel_ordinal],previous_valid[channel_ordinal]==1u);
+            if((scene_word(base+24u)&0x100u)!=0u && previous_valid[channel_ordinal]==1u) {
+              let range=resident_range(base,coordinate);
+              // A chunk wholly on the same side as the previous sampled value cannot contain a
+              // crossing. The current scalar was fetched by the ordinary path above; the jump
+              // avoids every remaining sample up to this chunk's exit.
+              if(range.present && ((previous<iso && range.maximum<iso)||(previous>=iso && range.minimum>=iso))) {
+                let shape=vec3u(scene_word(base+16u),scene_word(base+17u),scene_word(base+18u));
+                let chunk_coordinate=coordinate/shape;
+                let source_direction=vec3f(dot(map0.xyz,direction),dot(map1.xyz,direction),dot(map2.xyz,direction));
+                let low_voxel=chunk_coordinate*shape;
+                let high_voxel=min((chunk_coordinate+vec3u(1u))*shape,dims);
+                let exit_voxel=select(low_voxel,high_voxel,source_direction>vec3f(0.0));
+                let exit_point=minimum+vec3f(exit_voxel)/vec3f(dims)*(maximum-minimum);
+                var skip_distance=far-distance;
+                for(var axis=0u;axis<3u;axis=axis+1u) {
+                  if(abs(source_direction[axis])>1e-8) {
+                    let candidate=(exit_point[axis]-source_point[axis])/source_direction[axis];
+                    if(candidate>0.0){skip_distance=min(skip_distance,candidate);}
+                  }
+                }
+                if(!surface_done && surface_distance>distance) {
+                  skip_distance=min(skip_distance,surface_distance-distance);
+                }
+                let skip_steps=max(1u,u32(floor(skip_distance/step_size)));
+                let actual_skip=min(skip_steps,steps-step);
+                executed=executed+actual_skip-1u;
+                step=step+actual_skip-1u;
+                continue;
+              }
+            }
             previous_values[channel_ordinal]=value; previous_valid[channel_ordinal]=1u;
             if(!((previous<iso && value>=iso)||(previous>=iso && value<iso))) { continue; }
             let xm=vec3u(select(coordinate.x-1u,coordinate.x,coordinate.x==0u),coordinate.y,coordinate.z);
@@ -6109,12 +6348,14 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
           if(traced && hits==2u){output[trace_base+25u]=bitcast<u32>(alpha);}
           hits=hits+1u;
           layer_sample=vec4f(layer_sample.rgb+remaining*alpha*shade*vec3f(byte(packed,0u),byte(packed,8u),byte(packed,16u)),layer_sample.a+remaining*alpha);
+          if(layer_sample.a>=0.999999){break;}
         }
         else { previous_valid[channel_ordinal]=0u; }
         }
       }
       if(traced && hits>0u && output[trace_base+26u]==0u){output[trace_base+26u]=bitcast<u32>(layer_sample.a);}
       let remaining=1.0-sample.a; sample=vec4f(sample.rgb+remaining*layer_sample.rgb,sample.a+remaining*layer_sample.a);
+      if(sample.a>=0.999999){break;}
       }
     }
     if(traced && hits>0u && output[trace_base+27u]==0u){output[trace_base+27u]=bitcast<u32>(sample.a);}

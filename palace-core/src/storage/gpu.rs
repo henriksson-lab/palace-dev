@@ -8,7 +8,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     mem::MaybeUninit,
+    sync::OnceLock,
 };
+
+fn storage_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PALACE_TRACE_STORAGE").is_some())
+}
 
 use super::{
     DataLocation, DataLongevity, DataVersion, DataVersionType, GarbageCollectId, LRUIndex,
@@ -1394,7 +1400,7 @@ impl Storage {
                     break;
                 };
             }
-            if collected_local > 0 {
+            if collected_local > 0 && storage_trace_enabled() {
                 println!(
                     "Garbage collect GPU{}: ({:?}) {}",
                     self.id.inner(),
@@ -1465,12 +1471,14 @@ impl Storage {
         }
         pt_release_batcher.run(device);
 
-        println!(
-            "Garbage collect GPU{}: {} | Unindexed: {}",
-            self.id.inner(),
-            bytesize::to_string(collected as _, true),
-            bytesize::to_string(unindexed as _, true),
-        );
+        if storage_trace_enabled() {
+            println!(
+                "Garbage collect GPU{}: {} | Unindexed: {}",
+                self.id.inner(),
+                bytesize::to_string(collected as _, true),
+                bytesize::to_string(unindexed as _, true),
+            );
+        }
 
         if collected > 0 {
             let _ = self.garbage_collect_id_gen.next();
