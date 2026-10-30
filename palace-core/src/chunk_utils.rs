@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{cmp::Reverse, collections::BTreeMap};
 
 use ash::vk;
 use itertools::Itertools;
@@ -35,6 +35,39 @@ pub struct TensorQueryValue(u64);
 impl From<u64> for TensorQueryValue {
     fn from(value: u64) -> Self {
         Self(value)
+    }
+}
+
+#[cfg(test)]
+mod feedback_priority_tests {
+    use super::*;
+
+    fn query(tensor: u64, chunk: u64) -> TensorQueryValue {
+        TensorQueryValue((tensor << CHUNK_INDEX_BITS) | chunk)
+    }
+
+    #[test]
+    fn interactive_feedback_prioritizes_coarse_lods_across_channels() {
+        let mut requests = vec![
+            query(0, 9),
+            query(1, 3),
+            query(2, 2),
+            query(3, 7),
+            query(4, 1),
+            query(5, 4),
+            query(6, 8),
+            query(7, 6),
+        ];
+        sort_requested_chunks(&mut requests, true, Some(4));
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.level() % 4)
+                .collect::<Vec<_>>(),
+            vec![3, 3, 2, 2, 1, 1, 0, 0]
+        );
+        assert_eq!(requests[0].chunk_index(), ChunkIndex(6));
+        assert_eq!(requests[1].chunk_index(), ChunkIndex(7));
     }
 }
 
@@ -163,6 +196,7 @@ impl<'a> RequestTable<'a> {
         batch_size: &mut usize,
         interactive: bool,
         force_reset: bool,
+        interactive_level_period: Option<usize>,
     ) -> RequestTableResult {
         if !self.0.newly_initialized && !force_reset {
             let mut to_request_linear = self.0.download_inserted(ctx, device).await;
@@ -178,6 +212,7 @@ impl<'a> RequestTable<'a> {
                 tensor_and_pt,
                 batch_size,
                 interactive,
+                interactive_level_period,
             )
             .await;
 
@@ -241,6 +276,20 @@ impl<'a> UseTable<'a> {
 
 pub struct Timeout;
 
+fn sort_requested_chunks(
+    requests: &mut [TensorQueryValue],
+    interactive: bool,
+    interactive_level_period: Option<usize>,
+) {
+    if interactive && interactive_level_period.is_some_and(|period| period > 0) {
+        let period = interactive_level_period.unwrap();
+        requests
+            .sort_unstable_by_key(|query| (Reverse(query.level() % period), query.chunk_index().0));
+    } else {
+        requests.sort_unstable();
+    }
+}
+
 pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: ElementType>(
     ctx: &OpaqueTaskContext<'cref, 'inv>,
     device: &DeviceContext,
@@ -248,9 +297,12 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
     tensor_and_pt: Vec<(&'inv TensorOperator<D, E>, &PageTableHandle<'_>)>,
     batch_size: &mut usize,
     interactive: bool,
+    interactive_level_period: Option<usize>,
 ) -> Result<(), Timeout> {
-    // Sort to get at least some benefit from spatial neighborhood
-    to_request_linear.sort_unstable();
+    // Full refinement keeps level/chunk locality. Interactive work instead admits the coarsest
+    // requested level first: one coarse brick usually covers much more of the screen than one
+    // level-zero brick, producing a useful bounded preview without increasing the I/O batch.
+    sort_requested_chunks(to_request_linear, interactive, interactive_level_period);
 
     let max_batch_size = to_request_linear.len().max(*batch_size);
 

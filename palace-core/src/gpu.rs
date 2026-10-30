@@ -746,7 +746,10 @@ impl PortableDvrSceneFrameInput {
             rays,
             step_size,
             opacity_reference,
-            surface_events: vec![None; pixels],
+            // Empty is the compact representation of "no projected surfaces". Materializing
+            // one `None` per pixel made an ordinary camera frame allocate and clone a second
+            // full-size ray sidecar despite containing no surface events.
+            surface_events: Vec::new(),
         })
     }
 
@@ -791,7 +794,7 @@ impl PortableDvrSceneFrameInput {
             .map(|(pixel, ray)| {
                 let mut colour = [0.0_f32; 4];
                 let mut first = f32::INFINITY;
-                let surface = self.surface_events[pixel];
+                let surface = self.surface_events.get(pixel).copied().flatten();
                 let mut surface_done = false;
                 let composite_surface = |colour: &mut [f32; 4], event: PortableSurfaceEvent| {
                     let remaining = 1.0 - colour[3];
@@ -958,6 +961,18 @@ impl PortableDvrSceneFrameInput {
     /// Serialize the exact admitted scene for a fixed-binding backend. Page order is globally
     /// unique and each channel's contiguous page range is retained in its record.
     pub fn to_gpu_input(&self) -> Option<PortableDvrSceneGpuInput> {
+        self.to_gpu_input_impl(true)
+    }
+
+    /// Pack metadata, rays and page lengths without cloning scalar page words. Native persistent
+    /// recorders already hold the admitted pages and upload/cache them by storage identity; a
+    /// second full working-set copy here used to dominate warm server frames. Self-contained
+    /// browser packets continue to use [`Self::to_gpu_input`].
+    pub fn to_gpu_input_without_page_words(&self) -> Option<PortableDvrSceneGpuInput> {
+        self.to_gpu_input_impl(false)
+    }
+
+    fn to_gpu_input_impl(&self, include_page_words: bool) -> Option<PortableDvrSceneGpuInput> {
         let mut pages = Vec::new();
         let mut page_lengths = [0; PortableDvrPageFrameInput::MAX_PAGES];
         let mut layers = Vec::new();
@@ -970,7 +985,11 @@ impl PortableDvrSceneFrameInput {
                 for page in channel.volume.pages() {
                     let index = pages.len();
                     *page_lengths.get_mut(index)? = u32::try_from(page.words().len()).ok()?;
-                    pages.push(page.words().to_vec());
+                    pages.push(if include_page_words {
+                        page.words().to_vec()
+                    } else {
+                        Vec::new()
+                    });
                 }
                 let lut_offset = u32::try_from(transfer_lut.len()).ok()?;
                 transfer_lut.extend(channel.transfer().rgba_words());
@@ -1042,18 +1061,22 @@ impl PortableDvrSceneFrameInput {
             layers.push([offset, u32::try_from(layer.channels().len()).ok()?]);
         }
         let mut rays: Vec<u32> = self.rays.iter().flat_map(|ray| ray.words()).collect();
-        rays.extend(self.surface_events.iter().flat_map(|event| match event {
-            Some(event) => [
-                event.distance.to_bits(),
-                u32::from_be_bytes([
-                    ((1.0 - event.opacity) * 255.0).round() as u8,
-                    event.color_srgb[0],
-                    event.color_srgb[1],
-                    event.color_srgb[2],
-                ]),
-            ],
-            None => [f32::INFINITY.to_bits(), 0xff00_0000],
-        }));
+        if self.surface_events.is_empty() {
+            rays.extend((0..self.rays.len()).flat_map(|_| [f32::INFINITY.to_bits(), 0xff00_0000]));
+        } else {
+            rays.extend(self.surface_events.iter().flat_map(|event| match event {
+                Some(event) => [
+                    event.distance.to_bits(),
+                    u32::from_be_bytes([
+                        ((1.0 - event.opacity) * 255.0).round() as u8,
+                        event.color_srgb[0],
+                        event.color_srgb[1],
+                        event.color_srgb[2],
+                    ]),
+                ],
+                None => [f32::INFINITY.to_bits(), 0xff00_0000],
+            }));
+        }
         (pages.len() <= PortableDvrPageFrameInput::MAX_PAGES).then_some(PortableDvrSceneGpuInput {
             pages,
             page_lengths,
@@ -1165,6 +1188,10 @@ pub struct PortableFrameAttachments {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub first_opacity_distance: Vec<f32>,
+    /// Immutable annotation revision already composited before final GPU readback.
+    pub annotation_revision: Option<u64>,
+    /// Detection fragments resolved before the same GPU presentation readback.
+    pub scene_overlay_revision: Option<u64>,
 }
 
 impl PortableFrameAttachments {
@@ -1191,6 +1218,8 @@ impl PortableFrameAttachments {
                 height,
                 rgba,
                 first_opacity_distance,
+                annotation_revision: None,
+                scene_overlay_revision: None,
             },
         )
     }
@@ -3146,6 +3175,25 @@ impl PortableAnnotationCompositeInput {
         (primitives.len() <= Self::MAX_PRIMITIVES).then_some(Self { frame, primitives })
     }
 
+    /// Rasterize a sparse overlay larger than the static GPU packet. Admission stays bounded
+    /// by primitive count and clipped pixel work; GPU packet limits remain unchanged. A single
+    /// winner buffer preserves nearest-depth and declaration-order ties across the whole set.
+    pub fn composite_sparse_cpu(
+        frame: PortableFrameAttachments,
+        primitives: Vec<ProjectedAnnotationPrimitive>,
+        max_raster_work: usize,
+    ) -> Option<PortableFrameAttachments> {
+        const MAX_CPU_PRIMITIVES: usize = 262_144;
+        if primitives.len() > MAX_CPU_PRIMITIVES {
+            return None;
+        }
+        let input = Self { frame, primitives };
+        if input.estimated_raster_work() > max_raster_work {
+            return None;
+        }
+        input.composite_cpu()
+    }
+
     pub const fn frame(&self) -> &PortableFrameAttachments {
         &self.frame
     }
@@ -3291,7 +3339,7 @@ impl PortableAnnotationCompositeInput {
         }
     }
 
-    fn coverage_bounds(
+    pub fn coverage_bounds(
         primitive: ProjectedAnnotationPrimitive,
         width: u32,
         height: u32,
@@ -5983,9 +6031,33 @@ pub fn scene_dvr_dispatch(
     request_capacity: usize,
     request_probes: usize,
 ) -> Result<SceneDvrDispatch, String> {
-    let scene = input
-        .to_gpu_input()
-        .ok_or_else(|| "portable scene DVR could not serialize admitted input".to_owned())?;
+    scene_dvr_dispatch_impl(input, residency, request_capacity, request_probes, true)
+}
+
+/// Native-recorder variant of [`scene_dvr_dispatch`] which packs identical metadata and rays but
+/// leaves page vectors empty. The recorder binds `input`'s immutable pages directly.
+pub fn scene_dvr_dispatch_without_page_words(
+    input: &PortableDvrSceneFrameInput,
+    residency: Option<&PortablePageTable>,
+    request_capacity: usize,
+    request_probes: usize,
+) -> Result<SceneDvrDispatch, String> {
+    scene_dvr_dispatch_impl(input, residency, request_capacity, request_probes, false)
+}
+
+fn scene_dvr_dispatch_impl(
+    input: &PortableDvrSceneFrameInput,
+    residency: Option<&PortablePageTable>,
+    request_capacity: usize,
+    request_probes: usize,
+    include_page_words: bool,
+) -> Result<SceneDvrDispatch, String> {
+    let scene = (if include_page_words {
+        input.to_gpu_input()
+    } else {
+        input.to_gpu_input_without_page_words()
+    })
+    .ok_or_else(|| "portable scene DVR could not serialize admitted input".to_owned())?;
     let pixels = usize::try_from(input.width)
         .ok()
         .and_then(|width| width.checked_mul(input.height as usize))
@@ -6376,3 +6448,9 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
   }
 }
 "#;
+
+#[path = "gpu_world_annotation.rs"]
+pub mod world_annotation;
+
+#[path = "gpu_scene_overlay.rs"]
+pub mod scene_overlay;

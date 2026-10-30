@@ -6,25 +6,30 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 pub use palace_core::gpu::ProjectedAnnotationPrimitive;
-pub use palace_core::operators::raycaster::Shading;
+pub use palace_core::operators::raycaster::{RenderMode, Shading};
 pub use palace_core::transfunc::TransFuncOperator;
 use palace_core::{
     array::{ImageMetaData, VolumeMetaData},
     data::{LocalVoxelPosition, Vector, VoxelPosition},
-    dim::D3,
-    dtypes::{ScalarType, StaticElementType},
+    dim::{D1, D3, D4},
+    dtypes::{DType, ElementType, ScalarType, StaticElementType},
     jit::jit,
+    mat::Matrix,
     operators::{
         self,
-        raycaster::{entry_exit_points, raycast, CameraState, CompositingMode, RaycasterConfig},
-        rechunk::{rechunk, ChunkSize},
-        slice::{slice_and_squash_embedded, Range},
-        sliceviewer::{render_slice, slice_projection_mat, RenderConfig2D},
-        tensor::{LODTensorOperator, LODVolumeOperator},
+        raycaster::{
+            CameraState, CompositingMode, RaycasterConfig, entry_exit_points, raycast,
+            raycast_multi, raycast_multi_placed,
+        },
+        rechunk::{ChunkSize, rechunk},
+        slice::{Range, slice_and_squash_embedded},
+        sliceviewer::{RenderConfig2D, render_slice, slice_projection_mat},
+        tensor::{LODTensorOperator, LODVolumeOperator, TensorOperator},
     },
     runtime::{Deadline, RunTime},
 };
@@ -42,6 +47,7 @@ use palace_core::{
 pub struct PersistentFrameRenderer {
     runtime: RunTime,
     volumes: HashMap<VolumeKey, LODVolumeOperator<StaticElementType<f32>>>,
+    raw_scalar_volumes: HashMap<VolumeKey, LODVolumeOperator<DType>>,
     volume_lru: VecDeque<VolumeKey>,
     max_cached_datasets: usize,
 }
@@ -67,6 +73,217 @@ pub struct ScalarVolumeSelection {
     pub spatial_axes_xyz: [u32; 3],
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ScalarVolumeSource {
+    pub root: PathBuf,
+    pub selection: ScalarVolumeSelection,
+}
+
+/// One immutable categorical label volume ready for Palace's GPU mask compositor.
+/// The cache id is process-local and must change whenever any voxel, palette, or static display
+/// parameter changes. Large arrays are shared across camera requests rather than copied.
+#[derive(Clone, Debug)]
+pub struct NativeMaskVolume {
+    pub cache_id: u64,
+    pub dimensions_xyz: [u32; 3],
+    pub occupied_min_xyz: [u32; 3],
+    pub occupied_max_xyz: [u32; 3],
+    pub scene_zyx_to_voxel_xyz: [[f32; 4]; 3],
+    pub palette_indices: Arc<[u32]>,
+    /// Packed little-endian RGBA words (R in the low byte).
+    pub palette_rgba: Arc<[u32]>,
+    pub default_rgba: u32,
+    pub shaded: bool,
+    pub surface_only: bool,
+    pub exclude_volume_boundary: bool,
+}
+
+/// One sphere marker after projection by the exact camera used for the volume frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeProjectedMarker {
+    pub center_pixel: [f32; 2],
+    pub center_distance: f32,
+    pub depth_radius: f32,
+    pub radius_pixels: f32,
+    pub rgba: [u8; 4],
+}
+
+/// Immutable physical graph packet. Each 13-word record stores kind/flags, stable id, packed
+/// colour/alpha, screen-space radius, and three raw physical ZYX vertices. `cache_id` changes only
+/// when geometry or style changes, allowing Palace to retain the source GPU buffer across every
+/// camera pose.
+#[derive(Clone, Debug)]
+pub struct NativeWorldAnnotationPacket {
+    pub cache_id: u64,
+    pub primitive_count: u32,
+    pub words: Arc<[u32]>,
+}
+
+fn composite_native_markers(
+    colour: palace_core::operators::tensor::FrameOperator,
+    base_colour: palace_core::operators::tensor::FrameOperator,
+    raycast: palace_core::operators::tensor::FrameOperator,
+    markers: &[NativeProjectedMarker],
+    has_masks: bool,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    if markers.is_empty() {
+        return Ok(colour);
+    }
+    let mut words = Vec::with_capacity(markers.len() * 6);
+    for marker in markers {
+        words.extend([
+            u32::from_le_bytes(marker.rgba),
+            marker.center_pixel[0].to_bits(),
+            marker.center_pixel[1].to_bits(),
+            marker.center_distance.to_bits(),
+            marker.depth_radius.to_bits(),
+            marker.radius_pixels.to_bits(),
+        ]);
+    }
+    let word_count = u32::try_from(words.len()).map_err(|_| FrameError::InvalidTransfer)?;
+    let records =
+        TensorOperator::<D1, StaticElementType<u32>>::from_vec([word_count].into(), words)?;
+    Ok(
+        palace_core::operators::marker_composite::composite_raycast_markers(
+            colour,
+            base_colour,
+            raycast,
+            records,
+            u32::try_from(markers.len()).map_err(|_| FrameError::InvalidTransfer)?,
+            has_masks,
+        )?,
+    )
+}
+
+fn native_mask_operators(
+    mask: &NativeMaskVolume,
+) -> Result<
+    (
+        TensorOperator<D3, StaticElementType<u32>>,
+        TensorOperator<D1, StaticElementType<u32>>,
+        TensorOperator<D1, StaticElementType<u32>>,
+    ),
+    FrameError,
+> {
+    if mask.cache_id == 0
+        || mask.dimensions_xyz.contains(&0)
+        || mask.palette_indices.len()
+            != mask
+                .dimensions_xyz
+                .iter()
+                .try_fold(1_usize, |n, value| n.checked_mul(*value as usize))
+                .ok_or(FrameError::InvalidTransfer)?
+    {
+        return Err(FrameError::InvalidTransfer);
+    }
+    let params = palace_core::operators::mask_composite::MaskCompositeParams {
+        dimensions_xyz: mask.dimensions_xyz,
+        occupied_min_xyz: mask.occupied_min_xyz,
+        occupied_max_xyz: mask.occupied_max_xyz,
+        scene_zyx_to_voxel_xyz: mask.scene_zyx_to_voxel_xyz,
+        default_rgba: mask.default_rgba,
+        shaded: mask.shaded,
+        surface_only: mask.surface_only,
+        exclude_volume_boundary: mask.exclude_volume_boundary,
+    };
+    let indices = TensorOperator::<D3, StaticElementType<u32>>::from_arc_with_id(
+        [
+            mask.dimensions_xyz[2],
+            mask.dimensions_xyz[1],
+            mask.dimensions_xyz[0],
+        ]
+        .into(),
+        mask.palette_indices.clone(),
+        id::Id::hash(&(mask.cache_id, "indices")),
+    )?;
+    let palette = TensorOperator::<D1, StaticElementType<u32>>::from_arc_with_id(
+        [u32::try_from(mask.palette_rgba.len()).map_err(|_| FrameError::InvalidTransfer)?].into(),
+        mask.palette_rgba.clone(),
+        id::Id::hash(&(mask.cache_id, "palette")),
+    )?;
+    let parameter_words: Arc<[u32]> = params.words().to_vec().into();
+    let parameter_tensor = TensorOperator::<D1, StaticElementType<u32>>::from_arc_with_id(
+        [palace_core::operators::mask_composite::MaskCompositeParams::WORDS as u32].into(),
+        parameter_words,
+        // Placement and surface display can differ between instances which deliberately share
+        // one immutable voxel cache id. These 26 words are cheap to hash and prevent a placed
+        // instance from reusing another instance's transform or shading flags.
+        id::Id::hash(&params.words()),
+    )?;
+    Ok((indices, palette, parameter_tensor))
+}
+
+fn composite_native_scene_overlays(
+    raycast: palace_core::operators::tensor::FrameOperator,
+    annotations: &[palace_core::gpu::ProjectedAnnotationPrimitive],
+    world_annotations: Option<&NativeWorldAnnotationPacket>,
+    masks: &[NativeMaskVolume],
+    markers: &[NativeProjectedMarker],
+    camera: Option<CameraRayBasis>,
+    frame_size: FrameSize,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    let world_colour = if let Some(packet) = world_annotations.filter(|p| p.primitive_count > 0) {
+        let word_count =
+            u32::try_from(packet.words.len()).map_err(|_| FrameError::InvalidTransfer)?;
+        let records = TensorOperator::<D1, StaticElementType<u32>>::from_arc_with_id(
+            [word_count].into(),
+            packet.words.clone(),
+            id::Id::hash(&(packet.cache_id, "world-annotations")),
+        )?;
+        let camera = camera.ok_or(FrameError::InvalidCamera {
+            orbit_delta: [0; 2],
+            zoom: f32::NAN,
+        })?;
+        palace_core::operators::world_annotation::composite_raycast_world_annotations(
+            raycast.clone(),
+            records,
+            packet.primitive_count,
+            palace_core::operators::world_annotation::WorldAnnotationCamera {
+                origin_zyx: camera.origin,
+                forward_zyx: camera.forward,
+                right_zyx: camera.right,
+                up_zyx: camera.up,
+                focal_scale: camera.focal_scale,
+                frame_size: [frame_size.width, frame_size.height],
+            },
+        )?
+    } else {
+        raycast.clone()
+    };
+    let base_colour = palace_core::operators::annotation_composite::composite_raycast_annotations(
+        world_colour,
+        annotations,
+    )?;
+    let mut colour = base_colour.clone();
+    if !masks.is_empty() {
+        let camera = camera.ok_or(FrameError::InvalidCamera {
+            orbit_delta: [0; 2],
+            zoom: f32::NAN,
+        })?;
+        let camera = palace_core::operators::mask_composite::MaskCameraBasis {
+            origin_zyx: camera.origin,
+            forward_zyx: camera.forward,
+            right_zyx: camera.right,
+            up_zyx: camera.up,
+            focal_scale: camera.focal_scale,
+            frame_size: [frame_size.width, frame_size.height],
+        };
+        for (index, mask) in masks.iter().enumerate() {
+            let (indices, palette, params) = native_mask_operators(mask)?;
+            colour = palace_core::operators::mask_composite::composite_raycast_mask(
+                colour,
+                raycast.clone(),
+                indices,
+                palette,
+                params,
+                camera,
+                index == 0,
+            )?;
+        }
+    }
+    composite_native_markers(colour, base_colour, raycast, markers, !masks.is_empty())
+}
+
 /// Serializable-by-construction scalar-channel display state for callers which cannot move a
 /// Palace operator graph across their render-worker boundary.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +295,85 @@ pub struct ScalarTransfer {
     /// Multiplier on the reference absorption distance. `1` is Palace's native diagonal/256;
     /// larger values let light travel farther through the volume.
     pub opacity_reference_scale: f32,
+    pub render_mode: ScalarRenderMode,
+    /// Proper rigid placement from the source physical frame into the scene physical frame.
+    /// Rows use Palace's native Z,Y,X coordinate order. Keeping placement beside the immutable
+    /// scalar selection lets the native graph move the volume without resampling its chunks.
+    pub placement: ScalarPlacement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScalarPlacement {
+    source_to_scene_zyx: [[f32; 4]; 3],
+}
+
+impl ScalarPlacement {
+    pub const IDENTITY: Self = Self {
+        source_to_scene_zyx: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+
+    /// Construct a proper rigid placement expressed in Palace Z,Y,X order.
+    pub fn new(source_to_scene_zyx: [[f32; 4]; 3]) -> Result<Self, FrameError> {
+        if source_to_scene_zyx
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(FrameError::InvalidPlacement);
+        }
+        for row in 0..3 {
+            for other in 0..3 {
+                let dot = (0..3)
+                    .map(|column| {
+                        source_to_scene_zyx[row][column] * source_to_scene_zyx[other][column]
+                    })
+                    .sum::<f32>();
+                let expected = if row == other { 1.0 } else { 0.0 };
+                if (dot - expected).abs() > 2.0e-4 {
+                    return Err(FrameError::InvalidPlacement);
+                }
+            }
+        }
+        let rows = source_to_scene_zyx;
+        let determinant = rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
+            - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
+            + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0]);
+        if (determinant - 1.0).abs() > 2.0e-4 {
+            return Err(FrameError::InvalidPlacement);
+        }
+        Ok(Self {
+            source_to_scene_zyx,
+        })
+    }
+
+    fn matrix(self) -> Matrix<D4, f32> {
+        // Palace homogeneous vectors are [w,z,y,x], so translation occupies column zero.
+        Matrix::from_fn(|row, column| match (row, column) {
+            (0, 0) => 1.0,
+            (0, _) => 0.0,
+            (_, 0) => self.source_to_scene_zyx[row - 1][3],
+            _ => self.source_to_scene_zyx[row - 1][column - 1],
+        })
+    }
+}
+
+impl Default for ScalarPlacement {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ScalarRenderMode {
+    #[default]
+    Volume,
+    Isosurface {
+        value: f32,
+    },
 }
 
 pub struct PersistentRenderResult {
@@ -119,6 +415,13 @@ impl Default for ProgressiveFramePolicy {
 pub struct PersistentRenderTimings {
     pub source_ms: f64,
     pub frame_graph_ms: f64,
+    /// CPU time constructing immutable overlay operators and binding persistent buffers.
+    pub overlay_prepare_ms: f64,
+    /// Timestamp-query result from the preceding world-annotation dispatch on this device.
+    /// Keeping it one frame behind avoids a GPU/CPU synchronization point in the render loop.
+    pub annotation_project_bin_gpu_ms: f64,
+    pub annotation_raster_gpu_ms: f64,
+    pub annotation_resolve_gpu_ms: f64,
     pub resolve_readback_ms: f64,
     pub source_cache_hit: bool,
 }
@@ -139,6 +442,7 @@ impl ScalarTransfer {
             || !(0.0..=1.0).contains(&self.opacity)
             || !self.opacity_reference_scale.is_finite()
             || self.opacity_reference_scale <= 0.0
+            || matches!(self.render_mode, ScalarRenderMode::Isosurface { value } if !value.is_finite())
         {
             return Err(FrameError::InvalidTransfer);
         }
@@ -165,6 +469,26 @@ impl ScalarTransfer {
                 ])
             },
         ))
+    }
+
+    fn camera_options(self) -> Result<CameraRenderOptions, FrameError> {
+        let (render_mode, isosurface_value) = match self.render_mode {
+            ScalarRenderMode::Volume => (RenderMode::Volume, 0.0),
+            ScalarRenderMode::Isosurface { value } => (RenderMode::Isosurface, value),
+        };
+        Ok(CameraRenderOptions {
+            shading: if render_mode == RenderMode::Isosurface {
+                Shading::Phong
+            } else {
+                Shading::None
+            },
+            transfer: self.operator()?,
+            lod_coarseness: 1.0,
+            render_mode,
+            isosurface_value,
+            isosurface_opacity: self.opacity,
+            placement: self.placement,
+        })
     }
 }
 
@@ -207,9 +531,193 @@ impl PersistentFrameRenderer {
                 .devices(devices)
                 .finish(storage_size, gpu_storage_size)?,
             volumes: HashMap::new(),
+            raw_scalar_volumes: HashMap::new(),
             volume_lru: VecDeque::new(),
             max_cached_datasets: max_cached_datasets.max(1),
         })
+    }
+
+    /// Compile and instantiate the camera-independent native scalar pipelines before the first
+    /// dataset request. Raycaster LOD count is a push constant, so this one-level procedural
+    /// graph warms the same Vulkan pipeline used by arbitrary image pyramids without reading or
+    /// pretending to cache any user data.
+    pub fn prewarm_native_scalar_pipelines(&mut self) -> Result<(), FrameError> {
+        let metadata = VolumeMetaData {
+            dimensions: VoxelPosition::fill(16.into()),
+            chunk_size: LocalVoxelPosition::fill(16.into()),
+        };
+        let volume = operators::procedural::ball(metadata, Default::default());
+        let size = FrameSize::new(16, 12)?;
+        let transfer = ScalarTransfer {
+            window: [0.0, 1.0],
+            color_srgb: [255, 255, 255],
+            opacity: 1.0,
+            inverted: false,
+            opacity_reference_scale: 1.0,
+            render_mode: ScalarRenderMode::Volume,
+            placement: ScalarPlacement::IDENTITY,
+        };
+        let frame = render_volume_with_camera_frame_using(
+            volume.clone(),
+            size,
+            CameraControls::default(),
+            transfer.camera_options()?,
+        )?;
+        prewarm_frame(&mut self.runtime, frame)?;
+
+        let mut isosurface = transfer;
+        isosurface.render_mode = ScalarRenderMode::Isosurface { value: 0.5 };
+        let frame = render_volume_with_camera_frame_using(
+            volume.clone(),
+            size,
+            CameraControls::default(),
+            isosurface.camera_options()?,
+        )?;
+        prewarm_frame(&mut self.runtime, frame)?;
+
+        let frame = render_volumes_with_camera_frame(
+            vec![volume.clone(), volume],
+            size,
+            CameraControls::default(),
+            vec![transfer; 2],
+        )?;
+        prewarm_frame(&mut self.runtime, frame)?;
+
+        // The mask compositor has one data-independent shader variant. Warm it on the same tiny
+        // procedural frame so the first user-selected label does not pay shader compilation;
+        // unlike eager source conversions, this does not scale with dtype or chunk shape.
+        let volume = operators::procedural::ball(metadata, Default::default());
+        let raycast = render_volume_with_camera_frame_using(
+            volume.clone(),
+            size,
+            CameraControls::default(),
+            transfer.camera_options()?,
+        )?;
+        let mask = NativeMaskVolume {
+            cache_id: u64::MAX,
+            dimensions_xyz: [16; 3],
+            occupied_min_xyz: [4; 3],
+            occupied_max_xyz: [12; 3],
+            scene_zyx_to_voxel_xyz: [[0., 0., 1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.]],
+            palette_indices: vec![1; 16 * 16 * 16].into(),
+            palette_rgba: vec![u32::from_le_bytes([255, 255, 255, 200])].into(),
+            default_rgba: u32::from_le_bytes([255, 255, 255, 200]),
+            shaded: true,
+            surface_only: true,
+            exclude_volume_boundary: false,
+        };
+        let basis = camera_ray_basis_for_volume(
+            volume.fine_metadata(),
+            volume.fine_embedding_data(),
+            CameraControls::default(),
+        )?;
+        let colour =
+            composite_native_scene_overlays(raycast, &[], None, &[mask], &[], Some(basis), size)?;
+        prewarm_frame(&mut self.runtime, colour)?;
+
+        // Point markers use a separate coverage-scaled raster/resolve pair. Warm its generic
+        // shader once so opening an object overlay cannot turn the first interaction into a
+        // pipeline-compilation pause.
+        let volume = operators::procedural::ball(metadata, Default::default());
+        let raycast = render_volume_with_camera_frame_using(
+            volume,
+            size,
+            CameraControls::default(),
+            transfer.camera_options()?,
+        )?;
+        let marker = NativeProjectedMarker {
+            center_pixel: [8.0, 6.0],
+            center_distance: 10.0,
+            depth_radius: 1.0,
+            radius_pixels: 3.0,
+            rgba: [255, 255, 255, 255],
+        };
+        let colour =
+            composite_native_scene_overlays(raycast, &[], None, &[], &[marker], None, size)?;
+        prewarm_frame(&mut self.runtime, colour)?;
+
+        // Physical graph annotations have their own projection/raster pair. The packet is
+        // immutable across cameras in production; warming it here also validates the native
+        // shader before the server begins accepting requests.
+        let volume = operators::procedural::ball(metadata, Default::default());
+        let raycast = render_volume_with_camera_frame_using(
+            volume.clone(),
+            size,
+            CameraControls::default(),
+            transfer.camera_options()?,
+        )?;
+        let basis = camera_ray_basis_for_volume(
+            volume.fine_metadata(),
+            volume.fine_embedding_data(),
+            CameraControls::default(),
+        )?;
+        let a = [8.0_f32, 6.0, 6.0];
+        let b = [8.0_f32, 10.0, 10.0];
+        let packet = NativeWorldAnnotationPacket {
+            cache_id: u64::MAX - 1,
+            primitive_count: 1,
+            words: vec![
+                2,
+                1,
+                u32::from_be_bytes([0, 255, 255, 255]),
+                1.0_f32.to_bits(),
+                a[0].to_bits(),
+                a[1].to_bits(),
+                a[2].to_bits(),
+                b[0].to_bits(),
+                b[1].to_bits(),
+                b[2].to_bits(),
+                b[0].to_bits(),
+                b[1].to_bits(),
+                b[2].to_bits(),
+            ]
+            .into(),
+        };
+        let colour = composite_native_scene_overlays(
+            raycast,
+            &[],
+            Some(&packet),
+            &[],
+            &[],
+            Some(basis),
+            size,
+        )?;
+        prewarm_frame(&mut self.runtime, colour)?;
+
+        // Selected NGFF volumes are sampled in their native scalar type. Raycaster shader
+        // identity includes that type but not source dimensions or chunk shape, so tiny in-memory
+        // tensors compile the useful variants without loading or allocating production bricks.
+        // This is intentionally different from prewarming the old integer-to-f32 JIT conversion,
+        // whose identity includes the exact brick element count and cannot be covered generally.
+        macro_rules! prewarm_native_type {
+            ($element:ty, $value:expr) => {{
+                let side = 8_u32;
+                let volume = TensorOperator::<D3, StaticElementType<$element>>::from_vec(
+                    VoxelPosition::fill(side.into()),
+                    vec![$value; (side * side * side) as usize],
+                )?
+                .embedded(Default::default())
+                .single_level_lod();
+                let frame = render_volume_with_camera_frame_using(
+                    volume.clone(),
+                    size,
+                    CameraControls::default(),
+                    transfer.camera_options()?,
+                )?;
+                prewarm_frame(&mut self.runtime, frame)?;
+                let frame = render_volumes_with_camera_frame(
+                    vec![volume.clone(), volume],
+                    size,
+                    CameraControls::default(),
+                    vec![transfer; 2],
+                )?;
+                prewarm_frame(&mut self.runtime, frame)?;
+            }};
+        }
+        prewarm_native_type!(u8, 1_u8);
+        prewarm_native_type!(u16, 1_u16);
+        prewarm_native_type!(u32, 1_u32);
+        Ok(())
     }
 
     /// Render one local dataset while retaining Palace runtime and source state for later frames.
@@ -309,9 +817,89 @@ impl PersistentFrameRenderer {
         ),
         FrameError,
     > {
-        let root = root.as_ref().to_path_buf();
-        let key = VolumeKey { root, selection };
+        if let Some(selection) = selection {
+            let source_started = Instant::now();
+            let (volume, hit) = self.cached_raw_scalar_volume(root.as_ref(), selection)?;
+            let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
+            let frame_started = Instant::now();
+            let frame = render_dynamic_volume_with_camera_frame_using(
+                volume, frame_size, controls, options,
+            )?;
+            let frame_graph_ms = frame_started.elapsed().as_secs_f64() * 1_000.0;
+            return Ok((
+                frame,
+                PersistentRenderTimings {
+                    source_ms,
+                    frame_graph_ms,
+                    source_cache_hit: hit,
+                    ..PersistentRenderTimings::default()
+                },
+            ));
+        }
         let source_started = Instant::now();
+        let (volume, source_cache_hit) = self.cached_volume(root.as_ref(), None)?;
+        let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
+        let frame_started = Instant::now();
+        let frame = render_volume_with_camera_frame_using(volume, frame_size, controls, options)?;
+        let frame_graph_ms = frame_started.elapsed().as_secs_f64() * 1_000.0;
+        Ok((
+            frame,
+            PersistentRenderTimings {
+                source_ms,
+                frame_graph_ms,
+                source_cache_hit,
+                ..PersistentRenderTimings::default()
+            },
+        ))
+    }
+
+    fn cached_raw_scalar_volume(
+        &mut self,
+        root: &Path,
+        selection: ScalarVolumeSelection,
+    ) -> Result<(LODVolumeOperator<DType>, bool), FrameError> {
+        let key = VolumeKey {
+            root: root.to_path_buf(),
+            selection: Some(selection),
+        };
+        let source_cache_hit = self.raw_scalar_volumes.contains_key(&key);
+        let volume = match self.raw_scalar_volumes.get(&key) {
+            Some(volume) => {
+                let volume = volume.clone();
+                self.touch_volume(&key);
+                volume
+            }
+            None => {
+                let selection = key
+                    .selection
+                    .as_ref()
+                    .expect("raw scalar cache keys always carry a selection");
+                let volume = load_local_zarr_scalar_volume_raw(&key.root, selection)?;
+                while self.volumes.len() + self.raw_scalar_volumes.len() >= self.max_cached_datasets
+                {
+                    let Some(oldest) = self.volume_lru.pop_front() else {
+                        break;
+                    };
+                    self.volumes.remove(&oldest);
+                    self.raw_scalar_volumes.remove(&oldest);
+                }
+                self.raw_scalar_volumes.insert(key.clone(), volume.clone());
+                self.volume_lru.push_back(key);
+                volume
+            }
+        };
+        Ok((volume, source_cache_hit))
+    }
+
+    fn cached_volume(
+        &mut self,
+        root: &Path,
+        selection: Option<ScalarVolumeSelection>,
+    ) -> Result<(LODVolumeOperator<StaticElementType<f32>>, bool), FrameError> {
+        let key = VolumeKey {
+            root: root.to_path_buf(),
+            selection,
+        };
         let source_cache_hit = self.volumes.contains_key(&key);
         let volume = match self.volumes.get(&key) {
             Some(volume) => {
@@ -324,27 +912,61 @@ impl PersistentFrameRenderer {
                     Some(selection) => load_local_zarr_scalar_volume(&key.root, selection)?,
                     None => load_local_zarr_volume(&key.root)?,
                 };
-                while self.volumes.len() >= self.max_cached_datasets {
+                while self.volumes.len() + self.raw_scalar_volumes.len() >= self.max_cached_datasets
+                {
                     let Some(oldest) = self.volume_lru.pop_front() else {
                         break;
                     };
                     self.volumes.remove(&oldest);
+                    self.raw_scalar_volumes.remove(&oldest);
                 }
                 self.volumes.insert(key.clone(), volume.clone());
                 self.volume_lru.push_back(key);
                 volume
             }
         };
+        Ok((volume, source_cache_hit))
+    }
+
+    fn local_zarr_multi_channel_frame(
+        &mut self,
+        sources: Vec<ScalarVolumeSource>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfers: Vec<ScalarTransfer>,
+    ) -> Result<
+        (
+            palace_core::operators::tensor::FrameOperator,
+            PersistentRenderTimings,
+        ),
+        FrameError,
+    > {
+        if !(2..=4).contains(&sources.len())
+            || sources.len() != transfers.len()
+            || transfers
+                .iter()
+                .any(|transfer| transfer.render_mode != ScalarRenderMode::Volume)
+        {
+            return Err(FrameError::InvalidTransfer);
+        }
+        let source_started = Instant::now();
+        let mut volumes = Vec::with_capacity(sources.len());
+        let mut all_hit = true;
+        for source in sources {
+            let (volume, hit) = self.cached_raw_scalar_volume(&source.root, source.selection)?;
+            volumes.push(volume);
+            all_hit &= hit;
+        }
         let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
         let frame_started = Instant::now();
-        let frame = render_volume_with_camera_frame_using(volume, frame_size, controls, options)?;
-        let frame_graph_ms = frame_started.elapsed().as_secs_f64() * 1_000.0;
+        let frame =
+            render_dynamic_volumes_with_camera_frame(volumes, frame_size, controls, transfers)?;
         Ok((
             frame,
             PersistentRenderTimings {
                 source_ms,
-                frame_graph_ms,
-                source_cache_hit,
+                frame_graph_ms: frame_started.elapsed().as_secs_f64() * 1_000.0,
+                source_cache_hit: all_hit,
                 ..PersistentRenderTimings::default()
             },
         ))
@@ -377,11 +999,7 @@ impl PersistentFrameRenderer {
             None,
             frame_size,
             controls,
-            CameraRenderOptions {
-                shading: Shading::None,
-                transfer: transfer.operator()?,
-                lod_coarseness: 1.0,
-            },
+            transfer.camera_options()?,
         )
     }
 
@@ -398,11 +1016,7 @@ impl PersistentFrameRenderer {
             Some(selection),
             frame_size,
             controls,
-            CameraRenderOptions {
-                shading: Shading::None,
-                transfer: transfer.operator()?,
-                lod_coarseness: 1.0,
-            },
+            transfer.camera_options()?,
         )
     }
 
@@ -420,11 +1034,7 @@ impl PersistentFrameRenderer {
             Some(selection),
             frame_size,
             controls,
-            CameraRenderOptions {
-                shading: Shading::None,
-                transfer: transfer.operator()?,
-                lod_coarseness: 1.0,
-            },
+            transfer.camera_options()?,
             policy,
         )
     }
@@ -440,23 +1050,30 @@ impl PersistentFrameRenderer {
         controls: CameraControls,
         transfer: ScalarTransfer,
         annotations: &[palace_core::gpu::ProjectedAnnotationPrimitive],
+        world_annotations: Option<&NativeWorldAnnotationPacket>,
+        masks: &[NativeMaskVolume],
+        markers: &[NativeProjectedMarker],
+        mask_camera: Option<CameraRayBasis>,
         policy: ProgressiveFramePolicy,
     ) -> Result<PersistentRenderResult, FrameError> {
-        let (raycast, timings) = self.local_zarr_frame(
+        let (raycast, mut timings) = self.local_zarr_frame(
             root,
             Some(selection),
             frame_size,
             controls,
-            CameraRenderOptions {
-                shading: Shading::None,
-                transfer: transfer.operator()?,
-                lod_coarseness: 1.0,
-            },
+            transfer.camera_options()?,
         )?;
-        let colour = palace_core::operators::annotation_composite::composite_raycast_annotations(
+        let overlay_started = Instant::now();
+        let colour = composite_native_scene_overlays(
             raycast.clone(),
             annotations,
+            world_annotations,
+            masks,
+            markers,
+            mask_camera,
+            frame_size,
         )?;
+        timings.overlay_prepare_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
         let deadline = Deadline::for_frame_duration(Instant::now(), policy.frame_duration);
         let mut rendered = render_frame_pair_with_runtime_versioned(
             &mut self.runtime,
@@ -468,7 +1085,135 @@ impl PersistentFrameRenderer {
         rendered.timings.source_ms = timings.source_ms;
         rendered.timings.frame_graph_ms = timings.frame_graph_ms;
         rendered.timings.source_cache_hit = timings.source_cache_hit;
+        rendered.timings.overlay_prepare_ms = timings.overlay_prepare_ms;
+        if world_annotations.is_some_and(|packet| packet.primitive_count > 0) {
+            let gpu = palace_core::operators::world_annotation::latest_gpu_timings();
+            rendered.timings.annotation_project_bin_gpu_ms = gpu.project_bin_ms;
+            rendered.timings.annotation_raster_gpu_ms = gpu.raster_ms;
+            rendered.timings.annotation_resolve_gpu_ms = gpu.resolve_ms;
+        }
         Ok(rendered)
+    }
+
+    pub fn render_local_zarr_two_scalar_selections_versioned_using(
+        &mut self,
+        sources: [ScalarVolumeSource; 2],
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfers: [ScalarTransfer; 2],
+        annotations: &[palace_core::gpu::ProjectedAnnotationPrimitive],
+        world_annotations: Option<&NativeWorldAnnotationPacket>,
+        masks: &[NativeMaskVolume],
+        markers: &[NativeProjectedMarker],
+        mask_camera: Option<CameraRayBasis>,
+        policy: ProgressiveFramePolicy,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        self.render_local_zarr_multi_scalar_selections_versioned_using(
+            sources.into(),
+            frame_size,
+            controls,
+            transfers.into(),
+            annotations,
+            world_annotations,
+            masks,
+            markers,
+            mask_camera,
+            policy,
+        )
+    }
+
+    pub fn render_local_zarr_multi_scalar_selections_versioned_using(
+        &mut self,
+        sources: Vec<ScalarVolumeSource>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfers: Vec<ScalarTransfer>,
+        annotations: &[palace_core::gpu::ProjectedAnnotationPrimitive],
+        world_annotations: Option<&NativeWorldAnnotationPacket>,
+        masks: &[NativeMaskVolume],
+        markers: &[NativeProjectedMarker],
+        mask_camera: Option<CameraRayBasis>,
+        policy: ProgressiveFramePolicy,
+    ) -> Result<PersistentRenderResult, FrameError> {
+        let (raycast, mut timings) =
+            self.local_zarr_multi_channel_frame(sources, frame_size, controls, transfers)?;
+        let deadline = Deadline::for_frame_duration(Instant::now(), policy.frame_duration);
+        let mut rendered = if annotations.is_empty()
+            && world_annotations.is_none_or(|packet| packet.primitive_count == 0)
+            && masks.is_empty()
+            && markers.is_empty()
+        {
+            render_frame_attachments_with_runtime_versioned(
+                &mut self.runtime,
+                raycast,
+                Some(deadline),
+                policy.read_depth,
+            )?
+        } else {
+            let overlay_started = Instant::now();
+            let colour = composite_native_scene_overlays(
+                raycast.clone(),
+                annotations,
+                world_annotations,
+                masks,
+                markers,
+                mask_camera,
+                frame_size,
+            )?;
+            timings.overlay_prepare_ms = overlay_started.elapsed().as_secs_f64() * 1_000.0;
+            render_frame_pair_with_runtime_versioned(
+                &mut self.runtime,
+                colour,
+                raycast,
+                Some(deadline),
+                policy.read_depth,
+            )?
+        };
+        rendered.timings = PersistentRenderTimings {
+            resolve_readback_ms: rendered.timings.resolve_readback_ms,
+            ..timings
+        };
+        if world_annotations.is_some_and(|packet| packet.primitive_count > 0) {
+            let gpu = palace_core::operators::world_annotation::latest_gpu_timings();
+            rendered.timings.annotation_project_bin_gpu_ms = gpu.project_bin_ms;
+            rendered.timings.annotation_raster_gpu_ms = gpu.raster_ms;
+            rendered.timings.annotation_resolve_gpu_ms = gpu.resolve_ms;
+        }
+        Ok(rendered)
+    }
+
+    pub fn refine_local_zarr_two_scalar_selections_versioned(
+        &mut self,
+        sources: [ScalarVolumeSource; 2],
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfers: [ScalarTransfer; 2],
+        frame_duration: Duration,
+    ) -> Result<PersistentRefineResult, FrameError> {
+        self.refine_local_zarr_multi_scalar_selections_versioned(
+            sources.into(),
+            frame_size,
+            controls,
+            transfers.into(),
+            frame_duration,
+        )
+    }
+
+    pub fn refine_local_zarr_multi_scalar_selections_versioned(
+        &mut self,
+        sources: Vec<ScalarVolumeSource>,
+        frame_size: FrameSize,
+        controls: CameraControls,
+        transfers: Vec<ScalarTransfer>,
+        frame_duration: Duration,
+    ) -> Result<PersistentRefineResult, FrameError> {
+        let (frame, mut timings) =
+            self.local_zarr_multi_channel_frame(sources, frame_size, controls, transfers)?;
+        let deadline = Deadline::for_frame_duration(Instant::now(), frame_duration);
+        let resolve_started = Instant::now();
+        let version = resolve_frame_gpu_with_runtime(&mut self.runtime, frame, Some(deadline))?;
+        timings.resolve_readback_ms = resolve_started.elapsed().as_secs_f64() * 1_000.0;
+        Ok(PersistentRefineResult { version, timings })
     }
 
     /// Advance one bounded Palace pass without copying colour or depth back to the CPU.
@@ -486,11 +1231,7 @@ impl PersistentFrameRenderer {
             Some(selection),
             frame_size,
             controls,
-            CameraRenderOptions {
-                shading: Shading::None,
-                transfer: transfer.operator()?,
-                lod_coarseness: 1.0,
-            },
+            transfer.camera_options()?,
         )?;
         let deadline = Deadline::for_frame_duration(Instant::now(), frame_duration);
         let resolve_started = Instant::now();
@@ -503,13 +1244,14 @@ impl PersistentFrameRenderer {
     pub fn invalidate_dataset(&mut self, root: impl AsRef<Path>) -> bool {
         let root = root.as_ref();
         self.volume_lru.retain(|candidate| candidate.root != root);
-        let before = self.volumes.len();
+        let before = self.volumes.len() + self.raw_scalar_volumes.len();
         self.volumes.retain(|key, _| key.root != root);
-        self.volumes.len() != before
+        self.raw_scalar_volumes.retain(|key, _| key.root != root);
+        self.volumes.len() + self.raw_scalar_volumes.len() != before
     }
 
     pub fn cached_dataset_count(&self) -> usize {
-        self.volumes.len()
+        self.volumes.len() + self.raw_scalar_volumes.len()
     }
 
     fn touch_volume(&mut self, key: &VolumeKey) {
@@ -601,9 +1343,8 @@ impl CameraControls {
     pub fn validate(self) -> Result<Self, FrameError> {
         const MAX_ORBIT_DELTA: i32 = 10_000;
         const MIN_ZOOM: f32 = 0.25;
-        const MAX_ZOOM: f32 = 4.0;
         if !self.zoom.is_finite()
-            || !(MIN_ZOOM..=MAX_ZOOM).contains(&self.zoom)
+            || self.zoom < MIN_ZOOM
             || self
                 .orbit_delta
                 .iter()
@@ -645,6 +1386,7 @@ pub enum FrameError {
         zoom: f32,
     },
     InvalidTransfer,
+    InvalidPlacement,
     InvalidSelection(String),
     Palace(palace_core::Error),
 }
@@ -665,13 +1407,19 @@ impl std::fmt::Display for FrameError {
             ),
             Self::InvalidCamera { orbit_delta, zoom } => write!(
                 formatter,
-                "camera controls must use a finite zoom in 0.25..=4.0 and orbit deltas within ±10000, got orbit={orbit_delta:?}, zoom={zoom}"
+                "camera controls must use a finite zoom of at least 0.25 and orbit deltas within ±10000, got orbit={orbit_delta:?}, zoom={zoom}"
             ),
             Self::InvalidTransfer => write!(
                 formatter,
                 "scalar transfer requires a finite increasing window and opacity in 0..=1"
             ),
-            Self::InvalidSelection(message) => write!(formatter, "invalid scalar volume selection: {message}"),
+            Self::InvalidPlacement => write!(
+                formatter,
+                "scalar placement must be a finite proper rigid transform"
+            ),
+            Self::InvalidSelection(message) => {
+                write!(formatter, "invalid scalar volume selection: {message}")
+            }
             Self::Palace(error) => write!(formatter, "Palace frame rendering failed: {error}"),
         }
     }
@@ -1058,10 +1806,10 @@ fn load_local_zarr_volume(
     Ok(volume)
 }
 
-fn load_local_zarr_scalar_volume(
+fn load_local_zarr_scalar_volume_raw(
     root: impl AsRef<Path>,
     selection: &ScalarVolumeSelection,
-) -> Result<LODVolumeOperator<StaticElementType<f32>>, FrameError> {
+) -> Result<LODVolumeOperator<DType>, FrameError> {
     if selection.channel_axis.is_none() && selection.source_index != 0 {
         return Err(FrameError::InvalidSelection(
             "a source without a channel axis only has channel zero".into(),
@@ -1127,21 +1875,27 @@ fn load_local_zarr_scalar_volume(
             palace_core::vec::Vector::new(ranges),
         )?);
     }
-    let volume = LODTensorOperator { levels: sliced }
+    LODTensorOperator { levels: sliced }
+        .try_into_static()
+        .ok_or_else(|| FrameError::InvalidSelection("selection did not produce XYZ".into()))
+}
+
+fn load_local_zarr_scalar_volume(
+    root: impl AsRef<Path>,
+    selection: &ScalarVolumeSelection,
+) -> Result<LODVolumeOperator<StaticElementType<f32>>, FrameError> {
+    load_local_zarr_scalar_volume_raw(root, selection)?
         .map(|level| {
             level.map_inner(|tensor| {
-                jit(tensor.into())
+                jit(tensor)
                     .cast(ScalarType::F32.into())
-                    .unwrap()
+                    .expect("supported scalar sources cast to f32")
                     .compile()
-                    .unwrap()
+                    .expect("scalar source conversion compiles")
             })
         })
-        .try_into_static()
-        .ok_or_else(|| FrameError::InvalidSelection("selection did not produce XYZ".into()))?
         .try_into()
-        .map_err(|error| FrameError::Palace(Box::new(error)))?;
-    Ok(volume)
+        .map_err(|error| FrameError::Palace(Box::new(error)))
 }
 
 fn render_volume_png(
@@ -1190,6 +1944,10 @@ pub struct CameraRenderOptions {
     pub shading: Shading,
     pub transfer: TransFuncOperator,
     pub lod_coarseness: f32,
+    pub render_mode: RenderMode,
+    pub isosurface_value: f32,
+    pub isosurface_opacity: f32,
+    pub placement: ScalarPlacement,
 }
 
 impl Default for CameraRenderOptions {
@@ -1198,6 +1956,10 @@ impl Default for CameraRenderOptions {
             shading: Shading::Phong,
             transfer: TransFuncOperator::red_ramp(0.0, 1.0),
             lod_coarseness: 1.0,
+            render_mode: RenderMode::Volume,
+            isosurface_value: 0.0,
+            isosurface_opacity: 1.0,
+            placement: ScalarPlacement::IDENTITY,
         }
     }
 }
@@ -1225,8 +1987,45 @@ fn render_volume_with_camera_frame(
     render_volume_with_camera_frame_using(volume, frame_size, controls, Default::default())
 }
 
-fn render_volume_with_camera_frame_using(
-    volume: LODVolumeOperator<StaticElementType<f32>>,
+fn render_dynamic_volume_with_camera_frame_using(
+    volume: LODVolumeOperator<DType>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+    options: CameraRenderOptions,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    let dtype = volume
+        .levels
+        .first()
+        .ok_or_else(|| FrameError::InvalidSelection("scalar pyramid has no levels".into()))?
+        .inner
+        .dtype();
+    if dtype.size != 1 {
+        return Err(FrameError::InvalidSelection(format!(
+            "native raycasting requires a scalar dtype, got {dtype}"
+        )));
+    }
+    macro_rules! render_typed {
+        ($element:ty) => {{
+            let typed: LODVolumeOperator<StaticElementType<$element>> = volume
+                .try_into()
+                .map_err(|error| FrameError::Palace(Box::new(error)))?;
+            render_volume_with_camera_frame_using(typed, frame_size, controls, options)
+        }};
+    }
+    match dtype.scalar {
+        ScalarType::U8 => render_typed!(u8),
+        ScalarType::U16 => render_typed!(u16),
+        ScalarType::U32 => render_typed!(u32),
+        ScalarType::F32 => render_typed!(f32),
+        other => Err(FrameError::InvalidSelection(format!(
+            "native raycasting supports uint8, uint16, uint32, and float32, not {}",
+            other.pretty_type()
+        ))),
+    }
+}
+
+fn render_volume_with_camera_frame_using<E: ElementType>(
+    volume: LODVolumeOperator<E>,
     frame_size: FrameSize,
     controls: CameraControls,
     options: CameraRenderOptions,
@@ -1240,18 +2039,221 @@ fn render_volume_with_camera_frame_using(
         dimensions: [frame_size.height, frame_size.width].into(),
         chunk_size: Vector::fill(512.into()),
     };
+    let source_to_scene = options.placement.matrix();
     let entry_exit = entry_exit_points(
         volume.fine_metadata(),
         volume.fine_embedding_data(),
         image_metadata.into(),
-        camera.projection_mat(image_metadata.dimensions).into(),
+        camera.projection_mat(image_metadata.dimensions) * &source_to_scene,
     );
     let mut config = RaycasterConfig::default();
     config.compositing_mode = CompositingMode::DVR;
     config.shading = options.shading;
     config.lod_coarseness = options.lod_coarseness;
+    config.render_mode = options.render_mode;
+    config.isosurface_value = options.isosurface_value;
+    config.isosurface_opacity = options.isosurface_opacity;
     let frame = raycast(volume, entry_exit, None, options.transfer, config)?;
     Ok(frame)
+}
+
+fn cast_dynamic_volume_to_f32(
+    volume: LODVolumeOperator<DType>,
+) -> Result<LODVolumeOperator<StaticElementType<f32>>, FrameError> {
+    volume
+        .map(|level| {
+            level.map_inner(|tensor| {
+                jit(tensor)
+                    .cast(ScalarType::F32.into())
+                    .expect("supported scalar sources cast to f32")
+                    .compile()
+                    .expect("scalar source conversion compiles")
+            })
+        })
+        .try_into()
+        .map_err(|error| FrameError::Palace(Box::new(error)))
+}
+
+fn render_dynamic_volumes_with_camera_frame(
+    volumes: Vec<LODVolumeOperator<DType>>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+    transfers: Vec<ScalarTransfer>,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    let dtypes = volumes
+        .iter()
+        .map(|volume| {
+            volume
+                .levels
+                .first()
+                .map(|level| level.inner.dtype())
+                .ok_or_else(|| FrameError::InvalidSelection("scalar pyramid has no levels".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let first_dtype = dtypes[0];
+    macro_rules! render_same_type {
+        ($element:ty) => {{
+            let typed = volumes
+                .into_iter()
+                .map(|volume| {
+                    volume
+                        .try_into()
+                        .map_err(|error| FrameError::Palace(Box::new(error)))
+                })
+                .collect::<Result<Vec<LODVolumeOperator<StaticElementType<$element>>>, _>>()?;
+            render_volumes_with_camera_frame(typed, frame_size, controls, transfers)
+        }};
+    }
+    if dtypes.iter().all(|dtype| *dtype == first_dtype) && first_dtype.size == 1 {
+        return match first_dtype.scalar {
+            ScalarType::U8 => render_same_type!(u8),
+            ScalarType::U16 => render_same_type!(u16),
+            ScalarType::U32 => render_same_type!(u32),
+            ScalarType::F32 => render_same_type!(f32),
+            _ => render_volumes_with_camera_frame(
+                volumes
+                    .into_iter()
+                    .map(cast_dynamic_volume_to_f32)
+                    .collect::<Result<Vec<_>, _>>()?,
+                frame_size,
+                controls,
+                transfers,
+            ),
+        };
+    }
+    render_volumes_with_camera_frame(
+        volumes
+            .into_iter()
+            .map(cast_dynamic_volume_to_f32)
+            .collect::<Result<Vec<_>, _>>()?,
+        frame_size,
+        controls,
+        transfers,
+    )
+}
+
+fn render_volumes_with_camera_frame<E: ElementType>(
+    volumes: Vec<LODVolumeOperator<E>>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+    transfers: Vec<ScalarTransfer>,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    if volumes.len() != transfers.len() || volumes.is_empty() {
+        return Err(FrameError::InvalidTransfer);
+    }
+    let camera = camera_for_volume(
+        volumes[0].fine_metadata(),
+        volumes[0].fine_embedding_data(),
+        controls,
+    )?;
+    let image_metadata = ImageMetaData {
+        dimensions: [frame_size.height, frame_size.width].into(),
+        chunk_size: Vector::fill(512.into()),
+    };
+    if transfers
+        .iter()
+        .skip(1)
+        .all(|transfer| transfer.placement == transfers[0].placement)
+    {
+        let entry_exit = entry_exit_points(
+            volumes[0].fine_metadata(),
+            volumes[0].fine_embedding_data(),
+            image_metadata.into(),
+            camera.projection_mat(image_metadata.dimensions) * &transfers[0].placement.matrix(),
+        );
+        let config = RaycasterConfig {
+            compositing_mode: CompositingMode::DVR,
+            shading: Shading::None,
+            lod_coarseness: 1.0,
+            render_mode: RenderMode::Volume,
+            ..RaycasterConfig::default()
+        };
+        let transfer_operators = transfers
+            .into_iter()
+            .map(ScalarTransfer::operator)
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(raycast_multi(
+            volumes,
+            entry_exit,
+            transfer_operators,
+            config,
+        )?);
+    }
+    // Build one physical ray box around every placed source while retaining the reference
+    // volume's camera. Each source is sampled by the inverse of its rigid placement inside the
+    // shared ray march; no completed 2-D frames are blended.
+    let mut scene_min = Vector::<D3, f32>::fill(f32::INFINITY);
+    let mut scene_max = Vector::<D3, f32>::fill(f32::NEG_INFINITY);
+    for (volume, transfer) in volumes.iter().zip(&transfers) {
+        let spacing = volume.fine_embedding_data().spacing;
+        let extent = volume.fine_metadata().dimensions.raw().f32() * spacing;
+        let low = spacing.scale(-0.5);
+        let high = extent - spacing.scale(0.5);
+        let source_to_scene = transfer.placement.matrix();
+        for corner in 0..8 {
+            let source = Vector::<D3, f32>::from(std::array::from_fn(|axis| {
+                if corner & (1 << axis) == 0 {
+                    low[axis]
+                } else {
+                    high[axis]
+                }
+            }));
+            let placed = source_to_scene.transform(&source);
+            scene_min = scene_min.zip(&placed, f32::min);
+            scene_max = scene_max.zip(&placed, f32::max);
+        }
+    }
+    let ray_box_extent = scene_max - scene_min;
+    if ray_box_extent
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return Err(FrameError::InvalidPlacement);
+    }
+    let ray_to_scene = Matrix::<D4, f32>::from_translation(scene_min);
+    let source_from_ray = transfers
+        .iter()
+        .map(|transfer| {
+            transfer
+                .placement
+                .matrix()
+                .invert()
+                .map(|scene_to_source| scene_to_source * &ray_to_scene)
+                .ok_or(FrameError::InvalidPlacement)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ray_box_metadata = VolumeMetaData {
+        dimensions: VoxelPosition::fill(1.into()),
+        chunk_size: LocalVoxelPosition::fill(1.into()),
+    };
+    let ray_box_embedding = palace_core::array::VolumeEmbeddingData {
+        spacing: ray_box_extent,
+    };
+    let entry_exit = entry_exit_points(
+        ray_box_metadata,
+        ray_box_embedding,
+        image_metadata.into(),
+        camera.projection_mat(image_metadata.dimensions) * &ray_to_scene,
+    );
+    let config = RaycasterConfig {
+        compositing_mode: CompositingMode::DVR,
+        shading: Shading::None,
+        lod_coarseness: 1.0,
+        render_mode: RenderMode::Volume,
+        ..RaycasterConfig::default()
+    };
+    let transfer_operators = transfers
+        .into_iter()
+        .map(ScalarTransfer::operator)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(raycast_multi_placed(
+        volumes,
+        entry_exit,
+        transfer_operators,
+        source_from_ray,
+        ray_box_extent,
+        config,
+    )?)
 }
 
 /// Reconstruct the fitted Palace camera ray from a volume's geometry alone.
@@ -1377,7 +2379,13 @@ fn camera_ray_basis_for_volume(
     let origin = camera.trackball.eye + camera.trackball.center;
     let forward = (-camera.trackball.eye).normalized();
     let right = forward.cross(camera.trackball.up).normalized();
-    let up = right.cross(forward).normalized();
+    // Palace uses a positive-height Vulkan viewport. Clip-space +Y therefore lands at a larger
+    // framebuffer row, unlike the conventional top-left image formula where camera +Y lands at
+    // a smaller row. `CameraRayBasis` is consumed in top-left row order by the mask compositor,
+    // portable renderer, marker projector, and depth sidecar. Reflect the camera's physical up
+    // vector here once so all of those consumers generate the exact rays rasterized by Palace.
+    // Keeping an unreflected basis made a mask appear to counter-rotate against its image volume.
+    let up = forward.cross(right).normalized();
     Ok(CameraRayBasis {
         origin: [origin[0], origin[1], origin[2]],
         forward: [forward[0], forward[1], forward[2]],
@@ -1496,10 +2504,11 @@ fn camera_ray_for_volume(
     let origin = camera.trackball.eye + camera.trackball.center;
     let forward = (-camera.trackball.eye).normalized();
     let right = forward.cross(camera.trackball.up).normalized();
-    let up = right.cross(forward).normalized();
+    // Match Palace's positive-height Vulkan viewport; see `camera_ray_basis_for_volume`.
+    let up = forward.cross(right).normalized();
     let horizontal = (2.0 * (pixel[0] as f32 + 0.5) / frame_size.width as f32) - 1.0;
-    // Browser and PFM coordinates are top-left, while the perspective camera's positive local
-    // Y is up. PFM encoding reverses rows explicitly, so this is the only Y conversion.
+    // Browser and PFM coordinates are top-left. `up` already includes Palace's framebuffer-Y
+    // reflection, so this conventional top-row-positive coordinate now follows the native frame.
     let vertical = 1.0 - (2.0 * (pixel[1] as f32 + 0.5) / frame_size.height as f32);
     let focal_scale = (camera.fov.to_radians() * 0.5).tan();
     let aspect = frame_size.width as f32 / frame_size.height as f32;
@@ -1548,6 +2557,29 @@ fn render_frame_attachments_with_runtime(
     frame: palace_core::operators::tensor::FrameOperator,
 ) -> Result<palace_png::FrameAttachments, FrameError> {
     Ok(render_frame_attachments_with_runtime_versioned(runtime, frame, None, true)?.attachments)
+}
+
+fn prewarm_frame(
+    runtime: &mut RunTime,
+    frame: palace_core::operators::tensor::FrameOperator,
+) -> Result<(), FrameError> {
+    for _ in 0..8 {
+        let result = render_frame_attachments_with_runtime_versioned(
+            runtime,
+            frame.clone(),
+            Some(Deadline::for_frame_duration(
+                Instant::now(),
+                Duration::from_millis(100),
+            )),
+            false,
+        )?;
+        if result.is_final() {
+            return Ok(());
+        }
+    }
+    Err(FrameError::Palace(
+        "native scalar pipeline prewarm did not converge".into(),
+    ))
 }
 
 fn render_frame_attachments_with_runtime_versioned(
@@ -1618,24 +2650,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scalar_placement_maps_palace_zyx_as_a_proper_rigid_transform() {
+        // XYZ: rotate +90 degrees about Z, then translate by (10,20,30).
+        let placement = ScalarPlacement::new([
+            [1.0, 0.0, 0.0, 30.0],
+            [0.0, 0.0, 1.0, 20.0],
+            [0.0, -1.0, 0.0, 10.0],
+        ])
+        .unwrap();
+        let transformed = placement
+            .matrix()
+            .transform(&Vector::<D3, f32>::from([3.0_f32, 2.0, 1.0]));
+        assert_eq!(
+            [transformed[0], transformed[1], transformed[2]],
+            [33.0, 21.0, 8.0]
+        );
+        assert!(
+            ScalarPlacement::new([
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scalar_placement_moves_the_native_volume_without_resampling_it() {
+        let metadata = VolumeMetaData {
+            dimensions: VoxelPosition::fill(16.into()),
+            chunk_size: LocalVoxelPosition::fill(16.into()),
+        };
+        let size = FrameSize::new(48, 36).unwrap();
+        let render = |placement| {
+            let volume = operators::procedural::ball(metadata, Default::default());
+            render_frame_attachments(
+                render_volume_with_camera_frame_using(
+                    volume,
+                    size,
+                    CameraControls::default(),
+                    CameraRenderOptions {
+                        placement,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let identity = render(ScalarPlacement::IDENTITY);
+        let translated = render(
+            ScalarPlacement::new([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 4.0],
+            ])
+            .unwrap(),
+        );
+        let centroid_x = |frame: &palace_png::FrameAttachments| {
+            let (sum, count) = frame
+                .color()
+                .pixels()
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(_, pixel)| pixel[3] != 0)
+                .fold((0_usize, 0_usize), |(sum, count), (index, _)| {
+                    (sum + index % size.width as usize, count + 1)
+                });
+            (sum as f32 / count as f32, count)
+        };
+        let (identity_x, identity_hits) = centroid_x(&identity);
+        let (translated_x, translated_hits) = centroid_x(&translated);
+        assert!(identity_hits > 0 && translated_hits > 0);
+        assert!(
+            (translated_x - identity_x).abs() > 1.0,
+            "placement did not move the rendered volume: {identity_x} -> {translated_x}"
+        );
+    }
+
+    #[test]
     fn camera_controls_reject_nonfinite_or_unbounded_input() {
         assert!(CameraControls::default().validate().is_ok());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: None,
-            orbit_delta: [10_001, 0],
-            zoom: 1.0,
-        }
-        .validate()
-        .is_err());
-        assert!(CameraControls {
-            focus_xyz: None,
-            orientation: None,
-            orbit_delta: [0, 0],
-            zoom: f32::NAN,
-        }
-        .validate()
-        .is_err());
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: None,
+                orbit_delta: [10_001, 0],
+                zoom: 1.0,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraControls {
+                focus_xyz: None,
+                orientation: None,
+                orbit_delta: [0, 0],
+                zoom: f32::NAN,
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -1679,18 +2794,22 @@ mod tests {
         for axis in 0..3 {
             assert!((from_eye[axis] / distance - basis.forward[axis]).abs() < 1e-5);
         }
-        assert!(CameraControls {
-            focus_xyz: Some([1.01, 0.5, 0.5]),
-            ..controls
-        }
-        .validate()
-        .is_err());
-        assert!(CameraControls {
-            focus_xyz: Some([f32::NAN, 0.5, 0.5]),
-            ..controls
-        }
-        .validate()
-        .is_err());
+        assert!(
+            CameraControls {
+                focus_xyz: Some([1.01, 0.5, 0.5]),
+                ..controls
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CameraControls {
+                focus_xyz: Some([f32::NAN, 0.5, 0.5]),
+                ..controls
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -1712,7 +2831,7 @@ mod tests {
     }
 
     #[test]
-    fn reconstructed_ray_matches_the_fitted_camera_projection_inverse() {
+    fn reconstructed_ray_matches_the_vulkan_framebuffer_projection_inverse() {
         use palace_core::cgmath::{InnerSpace, SquareMatrix, Vector4};
         use palace_core::dim::D3;
 
@@ -1738,7 +2857,9 @@ mod tests {
             camera.projection_mat(image_dimensions.global()).into();
         let inverse = projection.invert().unwrap();
         let horizontal = (2.0 * (pixel[0] as f32 + 0.5) / frame_size.width as f32) - 1.0;
-        let vertical = 1.0 - (2.0 * (pixel[1] as f32 + 0.5) / frame_size.height as f32);
+        // Palace deliberately uses a positive-height Vulkan viewport: framebuffer rows increase
+        // with clip-space Y. This sign is the contract that label and marker rays must follow.
+        let vertical = (2.0 * (pixel[1] as f32 + 0.5) / frame_size.height as f32) - 1.0;
         let unproject = |depth| {
             let point = inverse * Vector4::new(horizontal, vertical, depth, 1.0);
             point.truncate() / point.w
@@ -1875,6 +2996,110 @@ mod tests {
         assert!(frame.pixels().iter().any(|&value| value != 0));
     }
 
+    /// Physical graph geometry stays immutable while the camera changes. This exercises the
+    /// production GPU projection/compositing path with both a small point (the direct lane) and
+    /// a long segment (the tiled lane), and guards against an optimization producing a fast but
+    /// empty overlay.
+    #[test]
+    fn world_annotations_remain_visible_across_camera_changes() {
+        let metadata = VolumeMetaData {
+            dimensions: VoxelPosition::fill(32.into()),
+            chunk_size: LocalVoxelPosition::fill(32.into()),
+        };
+        let size = FrameSize::new(96, 72).unwrap();
+        let packet = NativeWorldAnnotationPacket {
+            cache_id: 0x77_6f_72_6c_64,
+            primitive_count: 2,
+            words: vec![
+                // A point in front of the volume, followed by a long diagonal segment. Alpha is
+                // stored inverted in the annotation record and zero therefore means opaque.
+                1,
+                11,
+                0x00ff0000,
+                3.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                2,
+                12,
+                0x0000ff00,
+                2.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                30.0_f32.to_bits(),
+                30.0_f32.to_bits(),
+                34.0_f32.to_bits(),
+                30.0_f32.to_bits(),
+                30.0_f32.to_bits(),
+            ]
+            .into(),
+        };
+        let render = |controls| {
+            let volume = operators::procedural::ball(metadata, Default::default());
+            let raycast = render_volume_with_camera_frame_using(
+                volume.clone(),
+                size,
+                controls,
+                CameraRenderOptions::default(),
+            )
+            .unwrap();
+            let basis = camera_ray_basis_for_volume(
+                volume.fine_metadata(),
+                volume.fine_embedding_data(),
+                controls,
+            )
+            .unwrap();
+            let composited = composite_native_scene_overlays(
+                raycast,
+                &[],
+                Some(&packet),
+                &[],
+                &[],
+                Some(basis),
+                size,
+            )
+            .unwrap();
+            render_frame_attachments(composited).unwrap()
+        };
+        let count_overlay_pixels = |frame: &palace_png::FrameAttachments| {
+            frame
+                .color()
+                .pixels()
+                .chunks_exact(4)
+                .filter(|pixel| {
+                    (pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
+                        || (pixel[1] > 180 && pixel[0] < 80 && pixel[2] < 80)
+                })
+                .count()
+        };
+        let front = render(CameraControls::default());
+        let rotated = render(CameraControls {
+            orbit_delta: [13, -7],
+            ..CameraControls::default()
+        });
+        assert!(
+            count_overlay_pixels(&front) > 20,
+            "front graph overlay is empty"
+        );
+        assert!(
+            count_overlay_pixels(&rotated) > 20,
+            "rotated graph overlay is empty"
+        );
+        assert_ne!(
+            front.color().pixels(),
+            rotated.color().pixels(),
+            "camera-only changes must reproject the persistent world geometry"
+        );
+    }
+
     #[test]
     fn synthetic_attachment_readback_has_paired_ray_distance() {
         let attachments =
@@ -1887,12 +3112,13 @@ mod tests {
             .ray_distance()
             .expect("raycaster must provide the paired distance surface");
         assert_eq!((depth.width(), depth.height()), (16, 12));
-        assert!(depth
-            .distances()
-            .iter()
-            .all(
-                |distance| (distance.is_finite() && *distance >= 0.0) || *distance == f32::INFINITY
-            ));
+        assert!(
+            depth
+                .distances()
+                .iter()
+                .all(|distance| (distance.is_finite() && *distance >= 0.0)
+                    || *distance == f32::INFINITY)
+        );
         assert!(
             depth
                 .distances()
@@ -1965,14 +3191,16 @@ mod tests {
             }
         }
         // The pixel bound is still enforced without opening anything.
-        assert!(camera_ray_for_geometry(
-            dimensions,
-            spacing,
-            frame_size,
-            CameraControls::default(),
-            [21, 0]
-        )
-        .is_err());
+        assert!(
+            camera_ray_for_geometry(
+                dimensions,
+                spacing,
+                frame_size,
+                CameraControls::default(),
+                [21, 0]
+            )
+            .is_err()
+        );
     }
 
     /// Fitting the camera once per frame must not change a single ray.

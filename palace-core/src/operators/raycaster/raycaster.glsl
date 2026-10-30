@@ -21,6 +21,7 @@ struct LOD {
     UVec3 chunk_size;
     UVec3 const_brick_table_chunk_size;
     Vec3 spacing;
+    float source_from_ray[12];
     uint _padding;
 };
 
@@ -33,7 +34,7 @@ layout(scalar, binding = 1) buffer EntryExitPoints{
 } entry_exit_points;
 
 layout(scalar, binding = 2) buffer LodBuffer {
-    LOD levels[NUM_LEVELS];
+    LOD levels[];
 } vol;
 
 layout(std430, binding = 3) buffer RayStateBuffer {
@@ -51,6 +52,42 @@ layout(std430, binding = 5) buffer RayDistanceBuffer {
 layout(std430, binding = 6) buffer TFTableBuffer {
     u8vec4 values[];
 } tf_table;
+
+#if NUM_CHANNELS >= 2
+layout(std430, binding = 7) buffer TFTableBuffer1 {
+    u8vec4 values[];
+} tf_table_1;
+#endif
+
+#if NUM_CHANNELS >= 3
+layout(std430, binding = 8) buffer TFTableBuffer2 {
+    u8vec4 values[];
+} tf_table_2;
+#endif
+
+#if NUM_CHANNELS >= 4
+layout(std430, binding = 9) buffer TFTableBuffer3 {
+    u8vec4 values[];
+} tf_table_3;
+#endif
+
+#if NUM_CHANNELS == 4
+layout(std430, binding = 10) buffer PreviousScalarBuffer {
+    float values[];
+} state_previous;
+#elif NUM_CHANNELS == 3
+layout(std430, binding = 9) buffer PreviousScalarBuffer {
+    float values[];
+} state_previous;
+#elif NUM_CHANNELS == 2
+layout(std430, binding = 8) buffer PreviousScalarBuffer {
+    float values[];
+} state_previous;
+#else
+layout(std430, binding = 7) buffer PreviousScalarBuffer {
+    float values[];
+} state_previous;
+#endif
 
 declare_push_consts(consts);
 
@@ -79,7 +116,48 @@ vec3 norm_to_world(vec3 pos, LOD l) {
     return voxel_to_world(norm_to_voxel(pos, l), l);
 }
 
-bool sample_ee(uvec2 pos, out EEPoint eep, LOD l) {
+vec3 ray_norm_to_world(vec3 pos, LOD root_level) {
+#ifdef PLACED_SCENE
+    return pos * to_glsl(consts.ray_box_extent);
+#else
+    // Preserve the established operation order exactly in ordinary/co-registered frames.
+    return norm_to_world(pos, root_level);
+#endif
+}
+
+float source_from_ray_component(LOD level, uint row, vec3 position, float homogeneous) {
+    uint base = row * 4u;
+    return level.source_from_ray[base] * homogeneous
+        + level.source_from_ray[base + 1u] * position.z
+        + level.source_from_ray[base + 2u] * position.y
+        + level.source_from_ray[base + 3u] * position.x;
+}
+
+vec3 source_from_ray_point(LOD level, vec3 position) {
+#ifdef PLACED_SCENE
+    return vec3(
+        source_from_ray_component(level, 2u, position, 1.0),
+        source_from_ray_component(level, 1u, position, 1.0),
+        source_from_ray_component(level, 0u, position, 1.0)
+    );
+#else
+    return position;
+#endif
+}
+
+vec3 source_from_ray_direction(LOD level, vec3 direction) {
+#ifdef PLACED_SCENE
+    return vec3(
+        source_from_ray_component(level, 2u, direction, 0.0),
+        source_from_ray_component(level, 1u, direction, 0.0),
+        source_from_ray_component(level, 0u, direction, 0.0)
+    );
+#else
+    return direction;
+#endif
+}
+
+bool sample_ee(uvec2 pos, out EEPoint eep, LOD root_level) {
     uvec2 out_mem_dim = to_glsl(consts.out_mem_dim);
 
     if(pos.x >= out_mem_dim.x || pos.y >= out_mem_dim.y) {
@@ -91,8 +169,8 @@ bool sample_ee(uvec2 pos, out EEPoint eep, LOD l) {
     vec4 entry = entry_exit_points.values[gID][0];
     vec4 exit = entry_exit_points.values[gID][1];
 
-    eep.entry = norm_to_world(entry.xyz, l);
-    eep.exit = norm_to_world(exit.xyz, l);
+    eep.entry = ray_norm_to_world(entry.xyz, root_level);
+    eep.exit = ray_norm_to_world(exit.xyz, root_level);
     eep.entry_distance = entry.a;
 
     return entry.a > 0.0 && exit.a > 0.0;
@@ -106,6 +184,73 @@ u8vec4 classify(float val) {
     return result;
 }
 
+#if NUM_CHANNELS >= 2
+u8vec4 classify_1(float val) {
+    u8vec4 result;
+    apply_tf(
+        tf_table_1.values,
+        consts.tf_len_1,
+        consts.tf_min_1,
+        consts.tf_max_1,
+        val,
+        result
+    );
+    return result;
+}
+#endif
+
+#if NUM_CHANNELS >= 3
+u8vec4 classify_2(float val) {
+    u8vec4 result;
+    apply_tf(
+        tf_table_2.values,
+        consts.tf_len_2,
+        consts.tf_min_2,
+        consts.tf_max_2,
+        val,
+        result
+    );
+    return result;
+}
+#endif
+
+#if NUM_CHANNELS >= 4
+u8vec4 classify_3(float val) {
+    u8vec4 result;
+    apply_tf(
+        tf_table_3.values,
+        consts.tf_len_3,
+        consts.tf_min_3,
+        consts.tf_max_3,
+        val,
+        result
+    );
+    return result;
+}
+#endif
+
+u8vec4 classify_channel(uint channel, float value) {
+    if(channel == 0u) {
+        return classify(value);
+    }
+#if NUM_CHANNELS >= 2
+    if(channel == 1u) {
+        return classify_1(value);
+    }
+#endif
+#if NUM_CHANNELS >= 3
+    if(channel == 2u) {
+        return classify_2(value);
+    }
+#endif
+#if NUM_CHANNELS >= 4
+    if(channel == 3u) {
+        return classify_3(value);
+    }
+#endif
+    return u8vec4(0);
+}
+
 #ifdef COMPOSITING_MOP
 bool update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float step_size) {
     if(state_color.a < color.a) {
@@ -113,6 +258,7 @@ bool update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float s
     }
     return color.a > 0u;
 }
+
 #endif
 
 #ifdef COMPOSITING_DVR
@@ -134,6 +280,59 @@ bool update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float s
 
     state_color = from_uniform(state_color_f);
     return alpha > 0.0;
+}
+
+#if NUM_CHANNELS >= 2
+bool update_multi_channel_state(
+    inout float t,
+    inout u8vec4 state_color,
+    u8vec4 samples[NUM_CHANNELS],
+    float step_size
+) {
+    const float REFERENCE_STEP_SIZE_INV = 256.0;
+    // Channel order is part of the scene contract. Compose every channel at this physical sample,
+    // then advance the ray accumulator once; blending completed 2-D frames would be incorrect.
+    vec4 layer = vec4(0.0);
+    for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+        vec4 sample_value = to_uniform(samples[channel]);
+        sample_value.a = 1.0 - pow(
+            1.0 - sample_value.a, step_size * REFERENCE_STEP_SIZE_INV);
+        layer.rgb += (1.0 - layer.a) * sample_value.a * sample_value.rgb;
+        layer.a += (1.0 - layer.a) * sample_value.a;
+    }
+    vec4 accumulated = to_uniform(state_color);
+    accumulated.rgb += (1.0 - accumulated.a) * layer.rgb;
+    accumulated.a += (1.0 - accumulated.a) * layer.a;
+    if (accumulated.a >= 0.95) {
+        accumulated.a = 1.0;
+        t = T_DONE;
+    }
+    state_color = from_uniform(accumulated);
+    return layer.a > 0.0;
+}
+#endif
+#endif
+
+#ifdef RENDER_ISOSURFACE
+bool update_isosurface_state(
+    inout float t,
+    inout u8vec4 state_color,
+    u8vec4 color,
+    float shade
+) {
+    vec4 surface_sample = to_uniform(color);
+    surface_sample.rgb *= shade;
+    surface_sample.a = clamp(consts.isosurface_opacity, 0.0, 1.0);
+    vec4 accumulated = to_uniform(state_color);
+    accumulated.rgb +=
+        (1.0 - accumulated.a) * surface_sample.a * surface_sample.rgb;
+    accumulated.a += (1.0 - accumulated.a) * surface_sample.a;
+    if (accumulated.a >= 0.95) {
+        accumulated.a = 1.0;
+        t = T_DONE;
+    }
+    state_color = from_uniform(accumulated);
+    return surface_sample.a > 0.0;
 }
 #endif
 
@@ -189,6 +388,9 @@ void main()
         if(valid) {
             float t = consts.reset_state != 0 ? 0.0 : state_cache.values[gID];
             u8vec4 state_color = t == 0.0 ? u8vec4(0) : state_colors.values[gID];
+            float previous_intensity = consts.reset_state != 0
+                ? 0.0
+                : state_previous.values[gID * NUM_CHANNELS];
 
             if(t != T_DONE) {
 
@@ -237,6 +439,12 @@ void main()
 
                 // Cache chunk access between try_sample calls
                 ChunkSampleState sample_state = init_chunk_sample_state();
+#if NUM_CHANNELS >= 2
+                ChunkSampleState additional_sample_states[NUM_CHANNELS - 1];
+                for(uint channel = 1u; channel < NUM_CHANNELS; ++channel) {
+                    additional_sample_states[channel - 1u] = init_chunk_sample_state();
+                }
+#endif
                 ChunkSampleState cbt_sample_state = init_chunk_sample_state();
 
                 while(t <= t_end) {
@@ -244,13 +452,21 @@ void main()
                     float pixel_dist_x = start_pixel_dist_x * (1.0-alpha) + end_pixel_dist_x * alpha;
                     float pixel_dist_y = start_pixel_dist_y * (1.0-alpha) + end_pixel_dist_y * alpha;
 
-                    while(level_num < NUM_LEVELS - 1) {
+                    while(level_num < consts.num_levels - 1) {
                         uint next = level_num+1;
-                        vec3 next_spacing = to_glsl_vec3(vol.levels[next].spacing);
-                        float left_spacing_dist = length(abs(dir_x) * next_spacing);
-                        float top_spacing_dist = length(abs(dir_y) * next_spacing);
-
-                        if(left_spacing_dist >= pixel_dist_x * lod_coarseness || top_spacing_dist >= pixel_dist_y * lod_coarseness) {
+                        bool any_channel_needs_finer = false;
+                        for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                            LOD next_level = vol.levels[channel * consts.num_levels + next];
+                            vec3 next_spacing = to_glsl_vec3(next_level.spacing);
+                            vec3 channel_dir_x = source_from_ray_direction(next_level, dir_x);
+                            vec3 channel_dir_y = source_from_ray_direction(next_level, dir_y);
+                            float left_spacing_dist = length(abs(channel_dir_x) * next_spacing);
+                            float top_spacing_dist = length(abs(channel_dir_y) * next_spacing);
+                            any_channel_needs_finer = any_channel_needs_finer
+                                || left_spacing_dist >= pixel_dist_x * lod_coarseness
+                                || top_spacing_dist >= pixel_dist_y * lod_coarseness;
+                        }
+                        if(any_channel_needs_finer) {
                             break;
                         }
                         level_num = next;
@@ -261,12 +477,24 @@ void main()
                     m_in.dimensions = level.dimensions.vals;
                     m_in.chunk_size = level.chunk_size.vals;
 
-                    vec3 p = start + t*dir;
+                    vec3 p_ray = start + t*dir;
+                    vec3 p = source_from_ray_point(level, p_ray);
+                    vec3 source_dir = source_from_ray_direction(level, dir);
 
                     vec3 pos_voxel_g = round(world_to_voxel(p, level));
                     float[3] pos_voxel = from_glsl(pos_voxel_g);
 
-                    float step = length(abs(dir) * to_glsl_vec3(level.spacing)) / oversampling_factor;
+                    float step = length(abs(source_dir) * to_glsl_vec3(level.spacing)) / oversampling_factor;
+#if NUM_CHANNELS >= 2
+                    for(uint channel = 1u; channel < NUM_CHANNELS; ++channel) {
+                        LOD channel_level = vol.levels[channel * consts.num_levels + level_num];
+                        vec3 channel_dir = source_from_ray_direction(channel_level, dir);
+                        float channel_step = length(
+                            abs(channel_dir) * to_glsl_vec3(channel_level.spacing)
+                        ) / oversampling_factor;
+                        step = min(step, channel_step);
+                    }
+#endif
 
                     #ifdef CONST_TABLE_DTYPE
                     TensorMetaData(3) const_table_m_in;
@@ -296,11 +524,23 @@ void main()
                             t += final_step;
 
                             u8vec4 sample_col = classify(sampled_chunk_value);
+                            #ifdef RENDER_ISOSURFACE
+                            bool crossing =
+                                (previous_intensity < consts.isosurface_value &&
+                                 sampled_chunk_value >= consts.isosurface_value) ||
+                                (previous_intensity >= consts.isosurface_value &&
+                                 sampled_chunk_value < consts.isosurface_value);
+                            previous_intensity = sampled_chunk_value;
+                            bool contributed = crossing && update_isosurface_state(
+                                t, state_color, sample_col, 1.0
+                            );
+                            #else
                             float norm_step = final_step / diag;
                             // Composite unconditionally: guarding the call behind the
                             // first-opacity test short-circuited it away after the first
                             // contribution, so every ray composited exactly one sample.
                             bool contributed = update_state(t, state_color, sample_col, norm_step);
+                            #endif
                             if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
                                 ray_distance = eep.entry_distance + sample_t;
                             }
@@ -308,7 +548,7 @@ void main()
                             continue;
                         }
                     } else if(cbt_sample_state.result == SAMPLE_RES_NOT_PRESENT) {
-                        uint64_t query_value = pack_tensor_query_value(cbt_sample_state.chunk_pos_linear, level_num + NUM_LEVELS);
+                        uint64_t query_value = pack_tensor_query_value(cbt_sample_state.chunk_pos_linear, level_num + consts.num_levels);
                         try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE, query_value);
                         break;
                     } else /*cbt_sample_state.result == SAMPLE_RES_OUTSIDE*/ {
@@ -328,6 +568,78 @@ void main()
                     #endif
 
 
+                    #if NUM_CHANNELS >= 2
+                    {
+                        u8vec4 sample_colors[NUM_CHANNELS];
+                        bool additional_missing = false;
+                        bool any_found = false;
+                        if(sample_state.result == SAMPLE_RES_NOT_PRESENT) {
+                            uint64_t query_value = pack_tensor_query_value(
+                                sample_state.chunk_pos_linear, level_num);
+                            try_insert_into_hash_table(
+                                request_table.values, REQUEST_TABLE_SIZE, query_value);
+                            additional_missing = true;
+                        } else if(sample_state.result == SAMPLE_RES_FOUND) {
+                            sample_colors[0] = classify(sampled_intensity);
+                            any_found = true;
+                        } else {
+                            sample_colors[0] = u8vec4(0);
+                        }
+                        for(uint channel = 1u; channel < NUM_CHANNELS; ++channel) {
+                            uint tensor_level = channel * consts.num_levels + level_num;
+                            LOD channel_level = vol.levels[tensor_level];
+                            TensorMetaData(3) channel_metadata;
+                            channel_metadata.dimensions = channel_level.dimensions.vals;
+                            channel_metadata.chunk_size = channel_level.chunk_size.vals;
+                            vec3 channel_point = source_from_ray_point(channel_level, p_ray);
+                            vec3 channel_voxel = round(world_to_voxel(channel_point, channel_level));
+                            float[3] channel_position = from_glsl(channel_voxel);
+                            INPUT_DTYPE channel_intensity_raw;
+                            try_sample(
+                                INPUT_DTYPE,
+                                3,
+                                channel_position,
+                                channel_metadata,
+                                channel_level.page_table_root,
+                                use_table,
+                                USE_TABLE_SIZE,
+                                additional_sample_states[channel - 1u],
+                                channel_intensity_raw
+                            );
+                            if(additional_sample_states[channel - 1u].result == SAMPLE_RES_NOT_PRESENT) {
+                                uint64_t query_value = pack_tensor_query_value(
+                                    additional_sample_states[channel - 1u].chunk_pos_linear,
+                                    tensor_level
+                                );
+                                try_insert_into_hash_table(
+                                    request_table.values, REQUEST_TABLE_SIZE, query_value);
+                                additional_missing = true;
+                                break;
+                            }
+                            if(additional_sample_states[channel - 1u].result == SAMPLE_RES_OUTSIDE) {
+                                sample_colors[channel] = u8vec4(0);
+                            } else {
+                                sample_colors[channel] = classify_channel(
+                                    channel, float(channel_intensity_raw));
+                                any_found = true;
+                            }
+                        }
+                        if(additional_missing) {
+                            break;
+                        }
+                        if(!any_found) {
+                            t += step;
+                            continue;
+                        }
+                        float sample_t = t;
+                        float norm_step = step / diag;
+                        bool contributed = update_multi_channel_state(
+                            t, state_color, sample_colors, norm_step);
+                        if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
+                            ray_distance = eep.entry_distance + sample_t;
+                        }
+                    }
+                    #else
                     if(sample_state.result == SAMPLE_RES_FOUND) {
                         u8vec4 sample_col = classify(sampled_intensity);
 
@@ -338,17 +650,35 @@ void main()
                         } else {
                             grad = normalize(to_glsl_vec3(level.spacing) * grad);
                         }
-                        sample_col.rgb = apply_phong_shading(sample_col, grad, dir, dir);
+                        #ifdef RENDER_VOLUME
+                        sample_col.rgb = apply_phong_shading(sample_col, grad, source_dir, source_dir);
+                        #endif
                         #endif
 
-                        float norm_step = step / diag;
                         // `update_state` takes `t` by reference and sets it to `T_DONE` — a NaN
                         // bit pattern — when this sample saturates the ray, so the sample's own
                         // distance must be captured first, as the constant-chunk path above does.
-                        // It is also called unconditionally: guarding it behind the first-opacity
-                        // test short-circuited compositing after the first contribution.
                         float sample_t = t;
+                        #ifdef RENDER_ISOSURFACE
+                        bool crossing =
+                            (previous_intensity < consts.isosurface_value &&
+                             sampled_intensity >= consts.isosurface_value) ||
+                            (previous_intensity >= consts.isosurface_value &&
+                             sampled_intensity < consts.isosurface_value);
+                        previous_intensity = sampled_intensity;
+                        float surface_shade = 1.0;
+                        #ifdef SHADING_PHONG
+                        // A scalar level set has no privileged winding. Use the absolute facing
+                        // term so both sides remain legible, matching the ordered-scene renderer.
+                        surface_shade = 0.22 + 0.78 * abs(dot(grad, -dir));
+                        #endif
+                        bool contributed = crossing && update_isosurface_state(
+                            t, state_color, sample_col, surface_shade
+                        );
+                        #else
+                        float norm_step = step / diag;
                         bool contributed = update_state(t, state_color, sample_col, norm_step);
+                        #endif
                         if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
                             ray_distance = eep.entry_distance + sample_t;
                         }
@@ -359,6 +689,7 @@ void main()
                     } else /*sample_state.result == SAMPLE_RES_OUTSIDE*/ {
                         // Should only happen at the border of the volume due to rounding errors
                     }
+                    #endif
 
 
                     t += step;
@@ -369,6 +700,7 @@ void main()
 
                 state_cache.values[gID] = t;
                 state_colors.values[gID] = state_color;
+                state_previous.values[gID * NUM_CHANNELS] = previous_intensity;
                 // The progressive march must never poison the paired attachment with an
                 // indeterminate distance. `+infinity` is the declared no-hit sentinel; a
                 // non-finite/negative intermediate value is not a valid physical distance.

@@ -9,4 +9,6 @@ ash = "0.38"
 palace-core = { path = "../palace-core" }
 id = { path = "../id" }
 png = "0.17.7"
+image-webp = "0.2.4"
+webp = { version = "0.3.1", default-features = false }
 bytemuck = "1.12"

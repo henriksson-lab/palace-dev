@@ -109,6 +109,15 @@ impl<const N: usize, E: OperatorParameter> OperatorParameter for [E; N] {
     }
 }
 
+impl<E: OperatorParameter> OperatorParameter for Vec<E> {
+    fn data_longevity(&self) -> DataLongevity {
+        self.iter()
+            .map(|value| value.data_longevity())
+            .min()
+            .unwrap_or(DataLongevity::Stable)
+    }
+}
+
 macro_rules! impl_for_tuples {
     ( ) => {};
     ( $first:ident, $( $rest:ident, )* ) => {

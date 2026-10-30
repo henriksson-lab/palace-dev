@@ -7,7 +7,11 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
+    time::Instant,
 };
 
 use palace_core::gpu::{
@@ -29,6 +33,9 @@ pub struct WgpuOperatorRecorder<'a> {
     scene_pages: Option<&'a Mutex<ScenePageCache>>,
     scene_buffers: Option<&'a Mutex<SceneBufferCache>>,
     scene_bind_group: Option<&'a Mutex<Option<CachedSceneBindGroup>>>,
+    scene_timestamps: Option<&'a OnceLock<wgpu::QuerySet>>,
+    scene_gpu_nanoseconds: Option<&'a AtomicU64>,
+    scene_host_phases: Option<&'a SceneHostPhaseCounters>,
 }
 
 /// Owned recorder suitable for installing in `RunTimeBuilder`. WGPU device and queue handles are
@@ -39,9 +46,14 @@ pub struct WgpuRuntimeRecorder {
     queue: wgpu::Queue,
     scene_pipeline: OnceLock<ScenePipeline>,
     annotation_pipeline: OnceLock<ScenePipeline>,
+    world_annotations: OnceLock<world_annotations::WorldAnnotationRenderer>,
+    scene_overlays: OnceLock<scene_overlays::SceneOverlayRenderer>,
     scene_pages: Mutex<ScenePageCache>,
     scene_buffers: Mutex<SceneBufferCache>,
     scene_bind_group: Mutex<Option<CachedSceneBindGroup>>,
+    scene_timestamps: OnceLock<wgpu::QuerySet>,
+    scene_gpu_nanoseconds: AtomicU64,
+    scene_host_phases: SceneHostPhaseCounters,
 }
 
 impl fmt::Debug for WgpuRuntimeRecorder {
@@ -97,6 +109,36 @@ struct CachedSceneBuffer {
 struct CachedSceneBindGroup {
     buffers: [usize; 9],
     group: Arc<wgpu::BindGroup>,
+}
+
+#[derive(Default)]
+struct SceneHostPhaseCounters {
+    pack_ns: AtomicU64,
+    prepare_ns: AtomicU64,
+    submit_wait_ns: AtomicU64,
+    decode_ns: AtomicU64,
+    passes: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SceneHostPhaseSnapshot {
+    pub pack_ms: f64,
+    pub prepare_ms: f64,
+    pub submit_wait_ms: f64,
+    pub decode_ms: f64,
+    pub passes: u64,
+}
+
+impl SceneHostPhaseCounters {
+    fn snapshot(&self) -> SceneHostPhaseSnapshot {
+        SceneHostPhaseSnapshot {
+            pack_ms: self.pack_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            prepare_ms: self.prepare_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            submit_wait_ms: self.submit_wait_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            decode_ms: self.decode_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            passes: self.passes.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl SceneBufferCache {
@@ -199,9 +241,14 @@ impl WgpuRuntimeRecorder {
             queue,
             scene_pipeline: OnceLock::new(),
             annotation_pipeline: OnceLock::new(),
+            world_annotations: OnceLock::new(),
+            scene_overlays: OnceLock::new(),
             scene_pages: Mutex::new(ScenePageCache::default()),
             scene_buffers: Mutex::new(SceneBufferCache::default()),
             scene_bind_group: Mutex::new(None),
+            scene_timestamps: OnceLock::new(),
+            scene_gpu_nanoseconds: AtomicU64::new(0),
+            scene_host_phases: SceneHostPhaseCounters::default(),
         }
     }
 
@@ -214,6 +261,17 @@ impl WgpuRuntimeRecorder {
         (&self.device, &self.queue)
     }
 
+    /// Monotonic hardware time spent in portable scene compute dispatches. Hosts snapshot this
+    /// before and after a route to separate actual GPU work from packing, queueing and readback.
+    /// It remains zero when the adapter does not expose timestamp queries.
+    pub fn scene_gpu_total_ms(&self) -> f64 {
+        self.scene_gpu_nanoseconds.load(Ordering::Relaxed) as f64 / 1_000_000.0
+    }
+
+    pub fn scene_host_phase_totals(&self) -> SceneHostPhaseSnapshot {
+        self.scene_host_phases.snapshot()
+    }
+
     /// Compile the fixed frame pipelines without allocating frame-sized buffers or submitting a
     /// dummy render. Servers call this once during startup so the first interactive annotation
     /// frame does not pay adapter shader compilation latency.
@@ -222,6 +280,10 @@ impl WgpuRuntimeRecorder {
             .get_or_init(|| create_scene_pipeline(&self.device));
         self.annotation_pipeline
             .get_or_init(|| create_annotation_pipeline(&self.device));
+        self.world_annotations
+            .get_or_init(|| world_annotations::WorldAnnotationRenderer::new(&self.device));
+        self.scene_overlays
+            .get_or_init(|| scene_overlays::SceneOverlayRenderer::new(&self.device));
     }
 
     pub fn record_dvr_scene_frame_with_residency(
@@ -239,6 +301,9 @@ impl WgpuRuntimeRecorder {
             &self.scene_pages,
             &self.scene_buffers,
             &self.scene_bind_group,
+            &self.scene_timestamps,
+            &self.scene_gpu_nanoseconds,
+            &self.scene_host_phases,
         )
         .record_dvr_scene_frame_with_residency(
             input,
@@ -246,6 +311,69 @@ impl WgpuRuntimeRecorder {
             request_capacity,
             request_probes,
         )
+    }
+
+    /// Project and composite immutable world annotations directly into the DVR output,
+    /// before the single paired colour/depth presentation readback.
+    pub fn record_dvr_scene_with_world_annotations(
+        &self, input: &PortableDvrSceneFrameInput, residency: Option<&PortablePageTable>,
+        request_capacity: usize, request_probes: usize,
+        packet: &palace_core::gpu::world_annotation::WorldAnnotationPacket,
+        camera: palace_core::gpu::world_annotation::WorldAnnotationCamera,
+        skip_integrated_surfaces: bool,
+    ) -> Result<(PortableFrameAttachments, Vec<u32>, Vec<u32>), String> {
+        self.record_dvr_scene_with_overlays(input,residency,request_capacity,request_probes,Some((packet,camera,skip_integrated_surfaces)),None)
+    }
+
+    /// One resident DVR -> detection overlay -> vector overlay -> final readback chain.
+    pub fn record_dvr_scene_with_overlays(
+        &self,input:&PortableDvrSceneFrameInput,residency:Option<&PortablePageTable>,request_capacity:usize,request_probes:usize,
+        annotations:Option<(&palace_core::gpu::world_annotation::WorldAnnotationPacket,palace_core::gpu::world_annotation::WorldAnnotationCamera,bool)>,
+        overlays:Option<&palace_core::gpu::scene_overlay::SceneOverlayPacket>,
+    )->Result<(PortableFrameAttachments,Vec<u32>,Vec<u32>),String>{
+        let annotations=annotations.map(|(packet,camera,skip)|(self.world_annotations.get_or_init(||world_annotations::WorldAnnotationRenderer::new(&self.device)),packet,camera,skip));
+        let overlays=overlays.map(|packet|(self.scene_overlays.get_or_init(||scene_overlays::SceneOverlayRenderer::new(&self.device)),packet));
+        let recorder=WgpuOperatorRecorder::with_pipeline_caches(&self.device,&self.queue,&self.scene_pipeline,&self.annotation_pipeline,&self.scene_pages,&self.scene_buffers,&self.scene_bind_group,&self.scene_timestamps,&self.scene_gpu_nanoseconds,&self.scene_host_phases);
+        let(frame,trace,requests)=recorder.record_dvr_scene_with_residency(input,residency,request_capacity,request_probes,true,annotations,overlays)?;
+        Ok((frame.ok_or("scene presentation omitted its attachments")?,trace,requests))
+    }
+
+    /// Hidden-volume/legacy bridge. Upload the base once, resolve both overlay families,
+    /// and read back once. A normal supported DVR scene calls the fused method above.
+    pub fn composite_scene_overlays_and_world(
+        &self,frame:&PortableFrameAttachments,overlays:Option<&palace_core::gpu::scene_overlay::SceneOverlayPacket>,
+        annotations:Option<(&palace_core::gpu::world_annotation::WorldAnnotationPacket,palace_core::gpu::world_annotation::WorldAnnotationCamera,bool)>,
+    )->Result<PortableFrameAttachments,String>{
+        if overlays.is_some()&&frame.annotation_revision.is_some(){return Err("detection overlays must precede vector annotations".into());}
+        if overlays.is_some_and(|p|p.width()!=frame.width||p.height()!=frame.height){return Err("overlay/frame dimensions disagree".into());}
+        let recorder=WgpuOperatorRecorder::new(&self.device,&self.queue);
+        let mut words:Vec<_>=frame.rgba.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect();words.extend(frame.first_opacity_distance.iter().map(|v|v.to_bits()));
+        let output=recorder.word_storage_buffer("combined overlay base frame",&words,true)?;
+        let read_words=words.len()+usize::from(annotations.is_some())*5;
+        let readback=self.device.create_buffer(&wgpu::BufferDescriptor{label:Some("combined overlay final readback"),size:(read_words*4) as u64,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
+        let mut encoder=self.device.create_command_encoder(&Default::default());
+        let overlay_pass=overlays.map(|p|self.scene_overlays.get_or_init(||scene_overlays::SceneOverlayRenderer::new(&self.device)).encode_scene(&self.device,&self.queue,&mut encoder,&output,p)).transpose()?;
+        let annotation_pass=annotations.map(|(p,camera,skip)|self.world_annotations.get_or_init(||world_annotations::WorldAnnotationRenderer::new(&self.device)).encode_scene(&self.device,&self.queue,&mut encoder,&output,frame.width,frame.height,p,camera,skip)).transpose()?;
+        encoder.copy_buffer_to_buffer(&output,0,&readback,0,(words.len()*4) as u64);
+        if let Some(pass)=annotation_pass.as_ref(){encoder.copy_buffer_to_buffer(&pass.status_buffer,0,&readback,(words.len()*4) as u64,20);}
+        self.queue.submit([encoder.finish()]);let values=recorder.read_words(&readback,read_words)?;
+        if let Some(pass)=annotation_pass.as_ref(){pass.check(&values[words.len()..])?;}
+        let mut result=scene_frame_from_output(frame.width,frame.height,&values[..words.len()])?.0;
+        result.annotation_revision=annotations.map(|(p,_,_)|p.cache_id()).or(frame.annotation_revision);
+        result.scene_overlay_revision=overlays.map(|p|p.cache_id()).or(frame.scene_overlay_revision);
+        drop(overlay_pass);Ok(result)
+    }
+
+    /// GPU annotation-only presentation for hidden image volumes and legacy volume routes.
+    pub fn record_world_annotation_composite(
+        &self,frame:&PortableFrameAttachments,
+        packet:&palace_core::gpu::world_annotation::WorldAnnotationPacket,
+        camera:palace_core::gpu::world_annotation::WorldAnnotationCamera,
+        skip_integrated_surfaces:bool,
+    )->Result<PortableFrameAttachments,String>{
+        let renderer=self.world_annotations.get_or_init(||world_annotations::WorldAnnotationRenderer::new(&self.device));
+        let (mut result,_)=renderer.composite_reference_with_surface_mode(&self.device,&self.queue,frame,packet,camera,skip_integrated_surfaces)?;
+        result.annotation_revision=Some(packet.cache_id());result.scene_overlay_revision=frame.scene_overlay_revision;Ok(result)
     }
 
     /// Run the same residency shader without copying or mapping its frame-sized colour/depth
@@ -266,6 +394,9 @@ impl WgpuRuntimeRecorder {
             &self.scene_pages,
             &self.scene_buffers,
             &self.scene_bind_group,
+            &self.scene_timestamps,
+            &self.scene_gpu_nanoseconds,
+            &self.scene_host_phases,
         )
         .record_dvr_scene_feedback_with_residency(
             input,
@@ -303,6 +434,9 @@ impl WgpuRuntimeRecorder {
             &self.scene_pages,
             &self.scene_buffers,
             &self.scene_bind_group,
+            &self.scene_timestamps,
+            &self.scene_gpu_nanoseconds,
+            &self.scene_host_phases,
         )
         .record_annotation_composite(input)
     }
@@ -355,6 +489,9 @@ impl<'a> WgpuOperatorRecorder<'a> {
             scene_pages: None,
             scene_buffers: None,
             scene_bind_group: None,
+            scene_timestamps: None,
+            scene_gpu_nanoseconds: None,
+            scene_host_phases: None,
         }
     }
 
@@ -366,6 +503,9 @@ impl<'a> WgpuOperatorRecorder<'a> {
         scene_pages: &'a Mutex<ScenePageCache>,
         scene_buffers: &'a Mutex<SceneBufferCache>,
         scene_bind_group: &'a Mutex<Option<CachedSceneBindGroup>>,
+        scene_timestamps: &'a OnceLock<wgpu::QuerySet>,
+        scene_gpu_nanoseconds: &'a AtomicU64,
+        scene_host_phases: &'a SceneHostPhaseCounters,
     ) -> Self {
         Self {
             device,
@@ -375,6 +515,9 @@ impl<'a> WgpuOperatorRecorder<'a> {
             scene_pages: Some(scene_pages),
             scene_buffers: Some(scene_buffers),
             scene_bind_group: Some(scene_bind_group),
+            scene_timestamps: Some(scene_timestamps),
+            scene_gpu_nanoseconds: Some(scene_gpu_nanoseconds),
+            scene_host_phases: Some(scene_host_phases),
         }
     }
 
@@ -416,6 +559,8 @@ impl<'a> WgpuOperatorRecorder<'a> {
             request_capacity,
             request_probes,
             true,
+            None,
+            None,
         )?;
         Ok((
             rendered.ok_or("scene presentation pass omitted its output")?,
@@ -437,6 +582,8 @@ impl<'a> WgpuOperatorRecorder<'a> {
             request_capacity,
             request_probes,
             false,
+            None,
+            None,
         )
         .map(|(_, _, requests)| requests)
     }
@@ -448,8 +595,29 @@ impl<'a> WgpuOperatorRecorder<'a> {
         request_capacity: usize,
         request_probes: usize,
         read_output: bool,
+        annotations: Option<(&world_annotations::WorldAnnotationRenderer,
+            &palace_core::gpu::world_annotation::WorldAnnotationPacket,
+            palace_core::gpu::world_annotation::WorldAnnotationCamera,bool)>,
+        overlays:Option<(&scene_overlays::SceneOverlayRenderer,&palace_core::gpu::scene_overlay::SceneOverlayPacket)>,
     ) -> Result<(Option<PortableFrameAttachments>, Vec<u32>, Vec<u32>), String> {
-        let dispatch = scene_dvr_dispatch(input, residency, request_capacity, request_probes)?;
+        if let Some(phases) = self.scene_host_phases {
+            phases.passes.fetch_add(1, Ordering::Relaxed);
+        }
+        if overlays.is_some_and(|(_,p)|p.width()!=input.width||p.height()!=input.height){return Err("DVR/overlay dimensions disagree".into());}
+        let pack_started = Instant::now();
+        let dispatch = scene_dvr_dispatch_without_page_words(
+            input,
+            residency,
+            request_capacity,
+            request_probes,
+        )?;
+        if let Some(phases) = self.scene_host_phases {
+            phases.pack_ns.fetch_add(
+                pack_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        let prepare_started = Instant::now();
         let pixels = dispatch.pixels;
         let output_words = dispatch.output_words;
         let output_bytes = u64::try_from(
@@ -467,21 +635,26 @@ impl<'a> WgpuOperatorRecorder<'a> {
             .flat_map(|layer| layer.channels())
             .flat_map(|channel| channel.volume().pages())
             .collect::<Vec<_>>();
-        let pages = dispatch
-            .pages
+        let mut pages = input_pages
             .iter()
             .enumerate()
-            .map(|(index, words)| {
+            .map(|(index, page)| {
                 let label = format!("scene scalar page {index}");
-                match (self.scene_pages, input_pages.get(index)) {
-                    (Some(cache), Some(page)) if page.words().len() == words.len() => cache
+                match self.scene_pages {
+                    Some(cache) => cache
                         .lock()
                         .map_err(|_| "portable scene page cache lock was poisoned".to_owned())?
                         .buffer_for(self.device, self.queue, page, &label),
-                    _ => self.word_storage_buffer(&label, words, false).map(Arc::new),
+                    None => self
+                        .word_storage_buffer(&label, page.words(), false)
+                        .map(Arc::new),
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
+        while pages.len() < 4 {
+            let label = format!("scene scalar placeholder page {}", pages.len());
+            pages.push(Arc::new(self.word_storage_buffer(&label, &[], false)?));
+        }
         let scene_data = self.cached_scene_word_buffer(
             "metadata",
             "scene metadata and transfer LUT",
@@ -566,20 +739,59 @@ impl<'a> WgpuOperatorRecorder<'a> {
         } else {
             create_group()
         };
-        let readback = read_output
-            .then(|| {
+        let timestamp_features =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let timestamps = if self.device.features().contains(timestamp_features) {
+            self.scene_timestamps.map(|cache| {
+                cache.get_or_init(|| {
+                    self.device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some("scene DVR timestamps"),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2,
+                    })
+                })
+            })
+        } else {
+            None
+        };
+        let timestamp_resolve = timestamps
+            .map(|_| {
                 self.cached_scene_buffer(
-                    "output-readback",
-                    "scene DVR readback",
-                    output_bytes,
-                    wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    "timestamp-resolve",
+                    "scene DVR timestamp resolve",
+                    16,
+                    wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 )
             })
             .transpose()?;
+        let request_offset_words = if read_output { output_words } else { 0 };
+        let timestamp_offset_words = request_offset_words + request_capacity;
+        let annotation_offset_words = timestamp_offset_words + usize::from(timestamps.is_some()) * 4;
+        let readback_words = annotation_offset_words + usize::from(annotations.is_some()) * 5;
+        let readback_bytes = u64::try_from(readback_words.max(1) * 4)
+            .map_err(|_| "combined scene readback is too large".to_owned())?;
+        let readback = self.cached_scene_buffer(
+            "scene-readback",
+            "combined scene DVR readback",
+            readback_bytes,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        )?;
+        if let Some(phases) = self.scene_host_phases {
+            phases.prepare_ns.fetch_add(
+                prepare_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+                Ordering::Relaxed,
+            );
+        }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if let Some(timestamps) = timestamps {
+            encoder.write_timestamp(timestamps, 0);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&pipeline.pipeline);
@@ -591,25 +803,82 @@ impl<'a> WgpuOperatorRecorder<'a> {
                 1,
             );
         }
-        if let Some(readback) = &readback {
-            encoder.copy_buffer_to_buffer(&output, 0, readback, 0, output_bytes);
+        if let Some(timestamps) = timestamps {
+            encoder.write_timestamp(timestamps, 1);
+        }
+        let overlay_pass=overlays.map(|(renderer,packet)|renderer.encode_scene(self.device,self.queue,&mut encoder,&output,packet)).transpose()?;
+        let annotation_pass=annotations.map(|(renderer,packet,camera,skip)|
+            renderer.encode_scene(self.device,self.queue,&mut encoder,&output,input.width,input.height,packet,camera,skip)).transpose()?;
+        if let Some(pass)=annotation_pass.as_ref(){
+            encoder.copy_buffer_to_buffer(&pass.status_buffer,0,&readback,(annotation_offset_words*4) as u64,20);
+        }
+        if read_output {
+            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output_bytes);
         }
         let request_bytes = u64::try_from(request_capacity * 4)
             .map_err(|_| "scene request table is too large".to_owned())?;
-        let request_readback = self.cached_scene_buffer(
-            "request-readback",
-            "scene request readback",
+        encoder.copy_buffer_to_buffer(
+            &request_buffer,
+            0,
+            &readback,
+            u64::try_from(request_offset_words * 4)
+                .map_err(|_| "scene request readback offset overflows".to_owned())?,
             request_bytes,
-            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        )?;
-        encoder.copy_buffer_to_buffer(&request_buffer, 0, &request_readback, 0, request_bytes);
+        );
+        if let (Some(timestamps), Some(resolve)) = (timestamps, timestamp_resolve.as_ref()) {
+            encoder.resolve_query_set(timestamps, 0..2, resolve, 0);
+            encoder.copy_buffer_to_buffer(
+                resolve,
+                0,
+                &readback,
+                u64::try_from(timestamp_offset_words * 4)
+                    .map_err(|_| "scene timestamp readback offset overflows".to_owned())?,
+                16,
+            );
+        }
+        let submit_started = Instant::now();
         self.queue.submit([encoder.finish()]);
-        let requests = self.read_words(&request_readback, request_capacity)?;
-        let Some(readback) = readback else {
+        let values = self.read_words(&readback, readback_words)?;
+        if let Some(phases) = self.scene_host_phases {
+            phases.submit_wait_ns.fetch_add(
+                submit_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        if let Some(pass)=annotation_pass.as_ref(){pass.check(&values[annotation_offset_words..annotation_offset_words+5])?;}
+        let requests = values[request_offset_words..timestamp_offset_words].to_vec();
+        if timestamps.is_some() {
+            let words = &values[timestamp_offset_words..timestamp_offset_words + 4];
+            let begin = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            let end = u64::from(words[2]) | (u64::from(words[3]) << 32);
+            let nanoseconds = (end.saturating_sub(begin) as f64
+                * f64::from(self.queue.get_timestamp_period()))
+            .round() as u64;
+            if let Some(total) = self.scene_gpu_nanoseconds {
+                total.fetch_add(nanoseconds, Ordering::Relaxed);
+            }
+        }
+        if !read_output {
             return Ok((None, Vec::new(), requests));
-        };
-        let values = self.read_words(&readback, output_words)?;
-        let (rendered, trace) = scene_frame_from_output(input.width, input.height, &values)?;
+        }
+        let decode_started = Instant::now();
+        let (mut rendered, trace) =
+            scene_frame_from_output(input.width, input.height, &values[..output_words])?;
+        rendered.annotation_revision=annotations.map(|(_,packet,_,_)|packet.cache_id());
+        rendered.scene_overlay_revision=overlays.map(|(_,packet)|packet.cache_id());
+        drop(overlay_pass);
+        if let Some(phases) = self.scene_host_phases {
+            phases.decode_ns.fetch_add(
+                decode_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+                Ordering::Relaxed,
+            );
+        }
         Ok((Some(rendered), trace, requests))
     }
 
@@ -2330,8 +2599,8 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
 /// production shader itself so a diagnostic can never describe a different kernel than the one
 /// that rendered the frame.
 pub use palace_core::gpu::{
-    scene_dvr_dispatch, scene_frame_from_output, SceneDvrDispatch, SCENE_DVR_SHADER,
-    SCENE_TRACE_LABELS, SCENE_TRACE_WORDS,
+    scene_dvr_dispatch, scene_dvr_dispatch_without_page_words, scene_frame_from_output,
+    SceneDvrDispatch, SCENE_DVR_SHADER, SCENE_TRACE_LABELS, SCENE_TRACE_WORDS,
 };
 
 #[cfg(test)]
@@ -3661,3 +3930,8 @@ mod tests {
         );
     }
 }
+
+/// Scalable portable world-space annotation compositing.
+pub mod world_annotations;
+
+pub mod scene_overlays;

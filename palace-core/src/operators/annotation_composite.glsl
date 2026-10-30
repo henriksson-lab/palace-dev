@@ -1,7 +1,9 @@
 layout(std430, binding = 0) readonly buffer Colour { uint rgba[]; } colour;
 layout(std430, binding = 1) readonly buffer Depth { float values[]; } depth;
 layout(std430, binding = 2) readonly buffer Records { uint words[]; } records;
-layout(std430, binding = 3) writeonly buffer Output { uint rgba[]; } output_image;
+layout(std430, binding = 3) readonly buffer BinOffsets { uint values[]; } bin_offsets;
+layout(std430, binding = 4) readonly buffer BinIndices { uint values[]; } bin_indices;
+layout(std430, binding = 5) writeonly buffer Output { uint rgba[]; } output_image;
 
 declare_push_consts(consts);
 
@@ -25,7 +27,13 @@ void main() {
     float best = 0.0;
     uint best_colour = 0u;
 
-    for (uint primitive = 0u; primitive < consts.primitive_count; ++primitive) {
+    uint tile_x = uint(pixel.x) / consts.tile_edge;
+    uint tile_y = uint(pixel.y) / consts.tile_edge;
+    uint tile = tile_y * consts.tile_grid_width + tile_x;
+    uint first = bin_offsets.values[tile];
+    uint end = bin_offsets.values[tile + 1u];
+    for (uint slot = first; slot < end; ++slot) {
+        uint primitive = bin_indices.values[slot];
         uint base = primitive * 13u;
         uint kind = records.words[base];
         uint annotation_colour = records.words[base + 2u];

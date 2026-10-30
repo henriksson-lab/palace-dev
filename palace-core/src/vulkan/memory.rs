@@ -2,7 +2,7 @@ use ash::vk;
 use std::{
     alloc::Layout,
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     mem::MaybeUninit,
     rc::Rc,
 };
@@ -38,7 +38,7 @@ const _: () = _scalar_align_check::<f64>();
 
 pub struct CachedAllocation {
     pub inner: Allocation,
-    //requested_layout: Layout, //May differ from layout of the allocation, at least in size
+    requested_layout: Layout, // May differ from the allocation layout, at least in size.
 }
 
 impl std::ops::Deref for CachedAllocation {
@@ -133,15 +133,17 @@ impl TempStates {
 }
 
 pub struct BufferStash {
-    //buffers: RefCell<HashMap<Layout, Vec<Allocation>>>,
+    buffers: RefCell<HashMap<Layout, Vec<Allocation>>>,
     buf_type: gpu_allocator::MemoryLocation,
     flags: vk::BufferUsageFlags,
 }
 
+const MAX_COMPLETED_STAGING_BUFFERS: usize = 4;
+
 impl BufferStash {
     pub fn new(buf_type: gpu_allocator::MemoryLocation, flags: vk::BufferUsageFlags) -> Self {
         Self {
-            //buffers: Default::default(),
+            buffers: Default::default(),
             buf_type,
             flags,
         }
@@ -151,39 +153,61 @@ impl BufferStash {
         device: &'a DeviceContext,
         layout: Layout,
     ) -> Request<'a, 'inv, CachedAllocation> {
-        //let mut buffers = self.buffers.borrow_mut();
-        //let buffers = buffers.entry(layout).or_default();
-        //let inner = if let Some(b) = buffers.pop() {
-        //    Request::ready(b)
-        //} else {
-        //    device
-        //        .storage
-        //        .request_allocate_raw(device, layout, self.flags, self.buf_type)
-        //};
-        let inner = device
-            .storage
-            .request_allocate_raw(device, layout, self.flags, self.buf_type);
+        let inner = self
+            .buffers
+            .borrow_mut()
+            .entry(layout)
+            .or_default()
+            .pop()
+            .map(Request::ready)
+            .unwrap_or_else(|| {
+                device
+                    .storage
+                    .request_allocate_raw(device, layout, self.flags, self.buf_type)
+            });
         inner.map(move |inner| CachedAllocation {
             inner,
-            //requested_layout: layout,
+            requested_layout: layout,
         })
     }
+
     /// Safety: The buffer must have previously been allocated from this stash
     pub unsafe fn return_buf(&self, device: &DeviceContext, allocation: CachedAllocation) {
-        //let mut buffers = self.buffers.borrow_mut();
-        //let entry = buffers.get_mut(&allocation.requested_layout).unwrap();
-        //entry.push(allocation.inner);
+        // Upload callers return before their transfer command has necessarily completed. Keep
+        // epoch-delayed destruction here; immediate reuse would race the GPU.
         let _ = TempRessource::new(device, allocation.inner);
     }
 
+    /// Return a buffer after the submission which used it has completed.
+    ///
+    /// Safety: the caller must have waited for the command-buffer epoch which last accessed the
+    /// allocation. GPU-to-CPU readback satisfies that condition before copying mapped bytes.
+    pub unsafe fn return_completed_buf(
+        &self,
+        device: &DeviceContext,
+        allocation: CachedAllocation,
+    ) {
+        let mut buffers = self.buffers.borrow_mut();
+        let cached = buffers.values().map(Vec::len).sum::<usize>();
+        if cached < MAX_COMPLETED_STAGING_BUFFERS {
+            buffers
+                .entry(allocation.requested_layout)
+                .or_default()
+                .push(allocation.inner);
+        } else {
+            drop(buffers);
+            let _ = TempRessource::new(device, allocation.inner);
+        }
+    }
+
     /// Safety: The device must be the same that was used for all `request`s.
-    pub unsafe fn deinitialize(&self, _device: &DeviceContext) {
-        //let mut buffers = self.buffers.borrow_mut();
-        //for (_, b) in buffers.drain() {
-        //    for b in b {
-        //        device.storage.deallocate(b);
-        //    }
-        //}
+    pub unsafe fn deinitialize(&self, device: &DeviceContext) {
+        let buffers = std::mem::take(&mut *self.buffers.borrow_mut());
+        for allocations in buffers.into_values() {
+            for allocation in allocations {
+                unsafe { device.storage.deallocate(allocation) };
+            }
+        }
     }
 }
 
@@ -512,6 +536,8 @@ pub async unsafe fn copy_to_cpu<'cref, 'inv>(
     // Safety: This is exactly the buffer that we requested above and it is no longer used
     // in the compute pipeline since we have waited for the command buffer to finish.
     unsafe {
-        device.staging_to_cpu.return_buf(device, staging_buf);
+        device
+            .staging_to_cpu
+            .return_completed_buf(device, staging_buf);
     }
 }

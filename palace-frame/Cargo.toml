@@ -9,3 +9,4 @@ description = "Headless Palace frame rendering for embedded and server transport
 palace-core = { path = "../palace-core", default-features = false }
 palace-io = { path = "../palace-io", features = ["zarr"] }
 palace-png = { path = "../palace-png" }
+id = { path = "../id" }

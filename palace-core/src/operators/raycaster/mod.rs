@@ -23,7 +23,8 @@ use crate::{
     vulkan::{
         memory::TempRessource,
         pipeline::{
-            ComputePipelineBuilder, DescriptorConfig, GraphicsPipelineBuilder, LocalSizeConfig,
+            AsDescriptors, ComputePipelineBuilder, DescriptorConfig, GraphicsPipelineBuilder,
+            LocalSizeConfig,
         },
         shader::Shader,
         DstBarrierInfo, SrcBarrierInfo,
@@ -585,6 +586,21 @@ pub enum Shading {
     Phong,
 }
 
+/// Scalar interpretation used while marching a ray. Isosurfaces retain the previous scalar per
+/// pixel across progressive passes, so a missing chunk or deadline cannot lose a crossing at the
+/// resume boundary.
+#[derive(state_link::State, Clone, Copy, Debug, PartialEq, Eq, id::Identify)]
+pub enum RenderMode {
+    Volume,
+    Isosurface,
+}
+
+impl Default for RenderMode {
+    fn default() -> Self {
+        Self::Volume
+    }
+}
+
 impl Shading {
     fn define_name(&self) -> &'static str {
         match self {
@@ -621,6 +637,9 @@ pub struct RaycasterConfig {
     #[cfg(feature = "python")]
     #[pyo3(get, set)]
     pub shading: Shading,
+    pub render_mode: RenderMode,
+    pub isosurface_value: f32,
+    pub isosurface_opacity: f32,
     #[cfg(not(feature = "python"))]
     pub shading: Shading,
 }
@@ -653,6 +672,9 @@ impl Default for RaycasterConfig {
             oversampling_factor: 1.0,
             compositing_mode: CompositingMode::MOP,
             shading: Shading::None,
+            render_mode: RenderMode::Volume,
+            isosurface_value: 0.0,
+            isosurface_opacity: 1.0,
         }
     }
 }
@@ -744,6 +766,118 @@ pub fn raycast<E: ElementType>(
     tf: TransFuncOperator,
     config: RaycasterConfig,
 ) -> Result<FrameOperator, Error> {
+    raycast_impl(
+        vec![input],
+        entry_exit_points,
+        const_brick_table,
+        vec![tf],
+        vec![Matrix::<D4, f32>::identity(D4::new())],
+        Vector::<D3, f32>::fill(0.0),
+        config,
+    )
+}
+
+/// March two co-registered scalar channels in one progressive Palace pass.
+///
+/// This is deliberately not two finished images blended afterwards: both transfer functions are
+/// evaluated at every ray sample, composed in channel order, and only then accumulated along the
+/// ray. The channels must share their complete physical pyramid so one entry/exit surface and LOD
+/// decision remain exact. Mixed volume/isosurface channels will be admitted when the progressive
+/// crossing state is generalized per channel; today this entry point is volume DVR only.
+pub fn raycast_two<E: ElementType>(
+    inputs: [LODVolumeOperator<E>; 2],
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    transfers: [TransFuncOperator; 2],
+    config: RaycasterConfig,
+) -> Result<FrameOperator, Error> {
+    raycast_multi(inputs.into(), entry_exit_points, transfers.into(), config)
+}
+
+/// March up to four co-registered scalar channels in one ordered progressive Palace pass.
+pub fn raycast_multi<E: ElementType>(
+    inputs: Vec<LODVolumeOperator<E>>,
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    transfers: Vec<TransFuncOperator>,
+    config: RaycasterConfig,
+) -> Result<FrameOperator, Error> {
+    let source_from_ray = vec![Matrix::<D4, f32>::identity(D4::new()); inputs.len()];
+    raycast_multi_placed(
+        inputs,
+        entry_exit_points,
+        transfers,
+        source_from_ray,
+        Vector::<D3, f32>::fill(0.0),
+        config,
+    )
+}
+
+/// March up to four scalar volumes in one ray coordinate frame.
+///
+/// `source_from_ray` maps the entry/exit box's physical coordinates into each source's physical
+/// coordinates. Unlike blending completed images, sampling every source at the same ray distance
+/// preserves front-to-back opacity when placed volumes overlap or are disjoint.
+pub fn raycast_multi_placed<E: ElementType>(
+    inputs: Vec<LODVolumeOperator<E>>,
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    transfers: Vec<TransFuncOperator>,
+    source_from_ray: Vec<Matrix<D4, f32>>,
+    ray_box_extent: Vector<D3, f32>,
+    config: RaycasterConfig,
+) -> Result<FrameOperator, Error> {
+    if inputs.is_empty() || inputs.len() > 4 || inputs.len() != transfers.len() {
+        return Err(
+            "Palace multi-channel raycasting requires one to four matched sources and transfers"
+                .into(),
+        );
+    }
+    let legacy_box = ray_box_extent.iter().all(|value| *value == 0.0);
+    if source_from_ray.len() != inputs.len()
+        || (!legacy_box
+            && ray_box_extent
+                .iter()
+                .any(|value| !value.is_finite() || *value <= 0.0))
+    {
+        return Err("Palace placed raycasting requires one finite transform per source and a positive ray box".into());
+    }
+    if config.compositing_mode != CompositingMode::DVR
+        || config.shading != Shading::None
+        || config.render_mode != RenderMode::Volume
+    {
+        return Err(
+            "multi-channel Palace raycasting currently requires unshaded volume DVR".into(),
+        );
+    }
+    let first = &inputs[0];
+    if inputs.iter().skip(1).any(|candidate| {
+        first.levels.len() != candidate.levels.len()
+            || first
+                .levels
+                .iter()
+                .zip(&candidate.levels)
+                .any(|(a, b)| a.metadata != b.metadata || a.embedding_data != b.embedding_data)
+    }) {
+        return Err("multi-channel Palace raycasting requires co-registered pyramids".into());
+    }
+    raycast_impl(
+        inputs,
+        entry_exit_points,
+        None,
+        transfers,
+        source_from_ray,
+        ray_box_extent,
+        config,
+    )
+}
+
+fn raycast_impl<E: ElementType>(
+    inputs: Vec<LODVolumeOperator<E>>,
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    const_brick_table: Option<LODVolumeOperator<E>>,
+    transfers: Vec<TransFuncOperator>,
+    source_from_ray: Vec<Matrix<D4, f32>>,
+    ray_box_extent: Vector<D3, f32>,
+    config: RaycasterConfig,
+) -> Result<FrameOperator, Error> {
     #[repr(C)]
     #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
     struct PushConstants {
@@ -755,7 +889,21 @@ pub fn raycast<E: ElementType>(
         tf_min: f32,
         tf_max: f32,
         tf_len: u32,
+        tf_min_1: f32,
+        tf_max_1: f32,
+        tf_len_1: u32,
+        tf_min_2: f32,
+        tf_max_2: f32,
+        tf_len_2: u32,
+        tf_min_3: f32,
+        tf_max_3: f32,
+        tf_len_3: u32,
         reset_state: u32,
+        isosurface_value: f32,
+        isosurface_opacity: f32,
+        num_levels: u32,
+        ray_box_extent: Vector<D3, f32>,
+        ray_box_extent_padding: u32,
     }
 
     #[repr(C)]
@@ -767,10 +915,15 @@ pub fn raycast<E: ElementType>(
         chunk_dim: Vector<D3, u32>,
         const_brick_table_chunk_dim: Vector<D3, u32>,
         spacing: Vector<D3, f32>,
+        /// Row-major homogeneous Palace Z,Y,X transform. Scalar layout keeps these twelve
+        /// floats contiguous for the shader's fixed-size array.
+        source_from_ray: [f32; 12],
         _padding: [u32; 2],
     }
 
+    let input = &inputs[0];
     let dtype: DType = input.dtype().into();
+    let num_channels = inputs.len();
 
     if dtype.size != 1 {
         return Err(format!("Tensor element must be one-dimensional: {:?}", dtype).into());
@@ -785,497 +938,697 @@ pub fn raycast<E: ElementType>(
         None
     };
 
-    Ok(
-        TensorOperator::unbatched(
-            op_descriptor!(),
-            Default::default(),
-            entry_exit_points.metadata,
-            (
-                input,
-                entry_exit_points.clone(),
-                const_brick_table,
-                DataParam(tf),
-                DataParam(config),
-                DataParam(dtype),
-                DataParam(const_table_dtype),
-            ),
-            |ctx,
-             pos,
-             loc,
-             (
-                input,
-                entry_exit_points,
-                const_brick_table,
-                tf,
-                config,
-                dtype,
-                const_table_dtype,
-            )| {
-                async move {
-                    let device = ctx.preferred_device(loc);
+    Ok(TensorOperator::unbatched(
+        op_descriptor!(),
+        Default::default(),
+        entry_exit_points.metadata,
+        (
+            inputs,
+            entry_exit_points.clone(),
+            const_brick_table,
+            transfers.into_iter().map(DataParam).collect::<Vec<_>>(),
+            DataParam(source_from_ray),
+            DataParam(ray_box_extent),
+            DataParam(config),
+            DataParam(dtype),
+            DataParam(const_table_dtype),
+            DataParam(num_channels),
+        ),
+        |ctx,
+         pos,
+         loc,
+         (
+            inputs,
+            entry_exit_points,
+            const_brick_table,
+            transfers,
+            source_from_ray,
+            ray_box_extent,
+            config,
+            dtype,
+            const_table_dtype,
+            num_channels,
+        )| {
+            async move {
+                let device = ctx.preferred_device(loc);
+                let input = &inputs[0];
+                let placed_scene = !ray_box_extent.iter().all(|value| *value == 0.0);
 
-                    let global_progress_state = ctx
-                        .submit(ctx.access_state_cache_shared::<RawSharedRaycastingState>(
-                            "global_progress_state",
-                            1,
-                        ))
-                        .await;
-                    let [ref global_progress_state] = &*global_progress_state else {
-                        panic!("Invalid size");
-                    };
+                let global_progress_state = ctx
+                    .submit(ctx.access_state_cache_shared::<RawSharedRaycastingState>(
+                        "global_progress_state",
+                        1,
+                    ))
+                    .await;
+                let [ref global_progress_state] = &*global_progress_state else {
+                    panic!("Invalid size");
+                };
 
-                    let progress_state = ctx
-                        .submit(ctx.access_state_cache::<RawRaycastingState>(
-                            pos,
-                            "progress_state",
-                            1,
-                        ))
+                let progress_state = ctx
+                    .submit(ctx.access_state_cache::<RawRaycastingState>(pos, "progress_state", 1))
+                    .await;
+                let mut progress_state = unsafe {
+                    progress_state.init(|r| {
+                        crate::data::fill_uninit(r, RaycastingState::Empty.into());
+                    })
+                };
+                let [ref mut progress_state] = &mut *progress_state else {
+                    panic!("Invalid size");
+                };
+
+                let lod_coarseness = match progress_state.unpack() {
+                    RaycastingState::Empty | RaycastingState::RenderingPreview => {
+                        config.lod_coarseness * config.preview_lod_coarseness_modifier
+                    }
+                    _ => config.lod_coarseness,
+                };
+
+                let mut reset_state = matches!(
+                    progress_state.unpack(),
+                    RaycastingState::Empty | RaycastingState::PreviewDone
+                );
+                let m_out = entry_exit_points.metadata;
+
+                let in_preview = progress_state.unpack() < RaycastingState::RenderingFull;
+
+                let state_ray = ctx
+                    .submit(ctx.access_state_cache_gpu(
+                        device,
+                        pos,
+                        "state_ray",
+                        Layout::array::<f32>(m_out.chunk_size.hmul()).unwrap(),
+                    ))
+                    .await;
+                let state_ray = state_ray.init(|v| {
+                    device.with_cmd_buffer(|cmd| unsafe {
+                        device.functions().cmd_fill_buffer(
+                            cmd.raw(),
+                            v.buffer,
+                            0,
+                            vk::WHOLE_SIZE,
+                            0,
+                        );
+                        // Reset state if we lose cache
+                        *progress_state = RaycastingState::Empty.into();
+                    });
+                });
+
+                let state_img = ctx
+                    .submit(ctx.access_state_cache_gpu(
+                        device,
+                        pos,
+                        "state_img",
+                        Layout::array::<Vector<D4, u8>>(m_out.chunk_size.hmul()).unwrap(),
+                    ))
+                    .await;
+                let state_img = state_img.init(|v| {
+                    device.with_cmd_buffer(|cmd| unsafe {
+                        device.functions().cmd_fill_buffer(
+                            cmd.raw(),
+                            v.buffer,
+                            0,
+                            vk::WHOLE_SIZE,
+                            0,
+                        );
+                        // Reset state if we lose cache
+                        *progress_state = RaycastingState::Empty.into();
+                    });
+                });
+                let state_depth = ctx
+                    .submit(ctx.access_state_cache_gpu(
+                        device,
+                        pos,
+                        "state_depth",
+                        Layout::array::<f32>(m_out.chunk_size.hmul()).unwrap(),
+                    ))
+                    .await;
+                let state_depth = state_depth.init(|v| {
+                    device.with_cmd_buffer(|cmd| unsafe {
+                        device.functions().cmd_fill_buffer(
+                            cmd.raw(),
+                            v.buffer,
+                            0,
+                            vk::WHOLE_SIZE,
+                            0x7F80_0000,
+                        );
+                        // Reset state if we lose cache.
+                        *progress_state = RaycastingState::Empty.into();
+                    });
+                });
+                let state_previous = ctx
+                    .submit(ctx.access_state_cache_gpu(
+                        device,
+                        pos,
+                        "state_previous_scalar",
+                        Layout::array::<f32>(m_out.chunk_size.hmul() * **num_channels).unwrap(),
+                    ))
+                    .await;
+                let state_previous = state_previous.init(|v| {
+                    device.with_cmd_buffer(|cmd| unsafe {
+                        device.functions().cmd_fill_buffer(
+                            cmd.raw(),
+                            v.buffer,
+                            0,
+                            vk::WHOLE_SIZE,
+                            0,
+                        );
+                        *progress_state = RaycastingState::Empty.into();
+                    });
+                });
+                let out_info = m_out.chunk_info(pos);
+
+                let request_table_size = 2048;
+                let use_table_size = 2048;
+
+                let raw_request_table = ctx
+                    .submit(ctx.access_state_cache_gpu(
+                        device,
+                        pos,
+                        "request_table",
+                        Layout::array::<FeedbackTableElement>(request_table_size).unwrap(),
+                    ))
+                    .await;
+                let mut request_table = RequestTable::new(device, raw_request_table);
+                let request_table_addr = request_table.buffer_address();
+
+                let raw_use_table = ctx
+                    .submit(ctx.access_state_cache_gpu(
+                        device,
+                        pos,
+                        "use_table",
+                        Layout::array::<FeedbackTableElement>(use_table_size).unwrap(),
+                    ))
+                    .await;
+                let mut use_table = UseTable::new(device, raw_use_table);
+                let use_table_addr = use_table.buffer_address();
+
+                let pipeline = device.request_state(
+                    (
+                        **num_channels,
+                        request_table_size,
+                        use_table_size,
+                        DataParam(placed_scene),
+                        config,
+                        dtype,
+                        const_table_dtype,
+                    ),
+                    |device,
+                     (
+                        num_channels,
+                        request_table_size,
+                        use_table_size,
+                        placed_scene,
+                        config,
+                        dtype,
+                        const_table_dtype,
+                    )| {
+                        ComputePipelineBuilder::new({
+                            let s = Shader::new(include_str!("raycaster.glsl"))
+                                .push_const_block::<PushConstants>()
+                                .define("NUM_CHANNELS", num_channels)
+                                .define("USE_TABLE_SIZE", use_table_size)
+                                .define("REQUEST_TABLE_SIZE", request_table_size)
+                                .define(config.compositing_mode.define_name(), 1)
+                                .define(config.shading.define_name(), 1)
+                                .define("INPUT_DTYPE", dtype.glsl_type())
+                                .ext(dtype.glsl_ext());
+                            let s = if *placed_scene {
+                                s.define("PLACED_SCENE", 1)
+                            } else {
+                                s
+                            };
+                            if let Some(const_table_dtype) = &**const_table_dtype {
+                                s.define("CONST_TABLE_DTYPE", const_table_dtype.glsl_type())
+                                    .ext(const_table_dtype.glsl_ext())
+                            } else {
+                                s
+                            }
+                            .define(
+                                match config.render_mode {
+                                    RenderMode::Volume => "RENDER_VOLUME",
+                                    RenderMode::Isosurface => "RENDER_ISOSURFACE",
+                                },
+                                1,
+                            )
+                        })
+                        .local_size(LocalSizeConfig::Auto2D)
+                        .build(device)
+                    },
+                )?;
+
+                let reuse_res = ctx.alloc_try_reuse_gpu(device, pos, out_info.mem_elements());
+                let gpu_brick_out = ctx.submit(reuse_res.request).await;
+                if reuse_res.new {
+                    device.with_cmd_buffer(|cmd| {
+                        unsafe {
+                            device.functions().cmd_fill_buffer(
+                                cmd.raw(),
+                                gpu_brick_out.buffer,
+                                0,
+                                gpu_brick_out.size,
+                                0x0,
+                            )
+                        };
+                    });
+                }
+
+                let wait_for_others = !global_progress_state.preview_all_done(ctx.current_frame)
+                    && progress_state.unpack() >= RaycastingState::PreviewDone;
+
+                let should_progress = ctx.past_deadline(in_preview).is_none() && !wait_for_others;
+
+                if reuse_res.new || should_progress {
+                    let request_batch_size = ctx
+                        .submit(ctx.access_state_cache(pos, "request_batch_size", 1))
                         .await;
-                    let mut progress_state = unsafe {
-                        progress_state.init(|r| {
-                            crate::data::fill_uninit(r, RaycastingState::Empty.into());
+                    let mut request_batch_size = unsafe {
+                        request_batch_size.init(|r| {
+                            crate::data::fill_uninit(r, 1usize);
                         })
                     };
-                    let [ref mut progress_state] = &mut *progress_state else {
-                        panic!("Invalid size");
-                    };
+                    let request_batch_size = &mut request_batch_size[0];
 
-                    let lod_coarseness = match progress_state.unpack() {
-                        RaycastingState::Empty | RaycastingState::RenderingPreview => {
-                            config.lod_coarseness * config.preview_lod_coarseness_modifier
-                        }
-                        _ => config.lod_coarseness,
-                    };
+                    let dst_info =
+                        DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ);
 
-                    let mut reset_state = matches!(
-                        progress_state.unpack(),
-                        RaycastingState::Empty | RaycastingState::PreviewDone
-                    );
-                    let m_out = entry_exit_points.metadata;
-
-                    let in_preview = progress_state.unpack() < RaycastingState::RenderingFull;
-
-                    let state_ray = ctx
-                        .submit(ctx.access_state_cache_gpu(
-                            device,
-                            pos,
-                            "state_ray",
-                            Layout::array::<f32>(m_out.chunk_size.hmul()).unwrap(),
-                        ))
+                    let eep = ctx
+                        .submit(
+                            entry_exit_points
+                                .chunks
+                                .request_gpu(device.id, pos, dst_info),
+                        )
                         .await;
-                    let state_ray = state_ray.init(|v| {
-                        device.with_cmd_buffer(|cmd| unsafe {
-                            device.functions().cmd_fill_buffer(
-                                cmd.raw(),
-                                v.buffer,
-                                0,
-                                vk::WHOLE_SIZE,
-                                0,
-                            );
-                            // Reset state if we lose cache
-                            *progress_state = RaycastingState::Empty.into();
-                        });
-                    });
 
-                    let state_img = ctx
-                        .submit(ctx.access_state_cache_gpu(
-                            device,
-                            pos,
-                            "state_img",
-                            Layout::array::<Vector<D4, u8>>(m_out.chunk_size.hmul()).unwrap(),
-                        ))
-                        .await;
-                    let state_img = state_img.init(|v| {
-                        device.with_cmd_buffer(|cmd| unsafe {
-                            device.functions().cmd_fill_buffer(
-                                cmd.raw(),
-                                v.buffer,
-                                0,
-                                vk::WHOLE_SIZE,
-                                0,
-                            );
-                            // Reset state if we lose cache
-                            *progress_state = RaycastingState::Empty.into();
-                        });
-                    });
-                    let state_depth = ctx
-                        .submit(ctx.access_state_cache_gpu(
-                            device,
-                            pos,
-                            "state_depth",
-                            Layout::array::<f32>(m_out.chunk_size.hmul()).unwrap(),
-                        ))
-                        .await;
-                    let state_depth = state_depth.init(|v| {
-                        device.with_cmd_buffer(|cmd| unsafe {
-                            device.functions().cmd_fill_buffer(
-                                cmd.raw(),
-                                v.buffer,
-                                0,
-                                vk::WHOLE_SIZE,
-                                0x7F80_0000,
-                            );
-                            // Reset state if we lose cache.
-                            *progress_state = RaycastingState::Empty.into();
-                        });
-                    });
-                    let out_info = m_out.chunk_info(pos);
-
-                    let request_table_size = 2048;
-                    let use_table_size = 2048;
-
-                    let raw_request_table = ctx
-                        .submit(ctx.access_state_cache_gpu(
-                            device,
-                            pos,
-                            "request_table",
-                            Layout::array::<FeedbackTableElement>(request_table_size).unwrap(),
-                        ))
-                        .await;
-                    let mut request_table = RequestTable::new(device, raw_request_table);
-                    let request_table_addr = request_table.buffer_address();
-
-                    let raw_use_table = ctx
-                        .submit(ctx.access_state_cache_gpu(
-                            device,
-                            pos,
-                            "use_table",
-                            Layout::array::<FeedbackTableElement>(use_table_size).unwrap(),
-                        ))
-                        .await;
-                    let mut use_table = UseTable::new(device, raw_use_table);
-                    let use_table_addr = use_table.buffer_address();
-
-                    let pipeline = device.request_state(
-                        (
-                            input.levels.len(),
-                            request_table_size,
-                            use_table_size,
-                            config,
-                            dtype,
-                            const_table_dtype,
-                        ),
-                        |device,
-                         (
-                            num_levels,
-                            request_table_size,
-                            use_table_size,
-                            config,
-                            dtype,
-                            const_table_dtype,
-                        )| {
-                            ComputePipelineBuilder::new({
-                                let s = Shader::new(include_str!("raycaster.glsl"))
-                                    .push_const_block::<PushConstants>()
-                                    .define("NUM_LEVELS", num_levels)
-                                    .define("USE_TABLE_SIZE", use_table_size)
-                                    .define("REQUEST_TABLE_SIZE", request_table_size)
-                                    .define(config.compositing_mode.define_name(), 1)
-                                    .define(config.shading.define_name(), 1)
-                                    .define("INPUT_DTYPE", dtype.glsl_type())
-                                    .ext(dtype.glsl_ext());
-                                if let Some(const_table_dtype) = &**const_table_dtype {
-                                    s.define("CONST_TABLE_DTYPE", const_table_dtype.glsl_type())
-                                        .ext(const_table_dtype.glsl_ext())
-                                } else {
-                                    s
-                                }
-                            })
-                            .local_size(LocalSizeConfig::Auto2D)
-                            .build(device)
-                        },
-                    )?;
-
-                    let reuse_res = ctx.alloc_try_reuse_gpu(device, pos, out_info.mem_elements());
-                    let gpu_brick_out = ctx.submit(reuse_res.request).await;
-                    if reuse_res.new {
-                        device.with_cmd_buffer(|cmd| {
-                            unsafe {
-                                device.functions().cmd_fill_buffer(
-                                    cmd.raw(),
-                                    gpu_brick_out.buffer,
-                                    0,
-                                    gpu_brick_out.size,
-                                    0x0,
-                                )
-                            };
-                        });
+                    let mut tf_data_gpu = Vec::with_capacity(transfers.len());
+                    for transfer in transfers {
+                        assert_eq!(transfer.table.metadata.dimension_in_chunks()[0].raw, 1);
+                        tf_data_gpu.push(
+                            ctx.submit(
+                                transfer
+                                    .table
+                                    .chunks
+                                    .request_scalar_gpu(device.id, dst_info),
+                            )
+                            .await,
+                        );
                     }
 
-                    let wait_for_others = !global_progress_state
-                        .preview_all_done(ctx.current_frame)
-                        && progress_state.unpack() >= RaycastingState::PreviewDone;
+                    let chunk_size = out_info.mem_dimensions.raw();
+                    let tf_data = transfers.iter().map(|tf| tf.data()).collect::<Vec<_>>();
+                    let transfer_data =
+                        |index: usize| tf_data.get(index).copied().unwrap_or_else(|| tf_data[0]);
 
-                    let should_progress =
-                        ctx.past_deadline(in_preview).is_none() && !wait_for_others;
+                    let mut lods = Vec::new();
+                    let mut lod_data = Vec::new();
+                    let const_brick_table_levels = const_brick_table
+                        .as_ref()
+                        .map(|t| t.levels.iter().map(|v| Some(v)).collect::<Vec<_>>())
+                        .unwrap_or(input.levels.iter().map(|_| None).collect::<Vec<_>>());
+                    for (level, const_brick_table_level) in
+                        input.levels.iter().zip(const_brick_table_levels)
+                    {
+                        let m_in = level.metadata;
+                        let emd = level.embedding_data;
+                        //let dim_in_bricks = m_in.dimension_in_chunks();
 
-                    if reuse_res.new || should_progress {
-                        let request_batch_size = ctx
-                            .submit(ctx.access_state_cache(pos, "request_batch_size", 1))
+                        let brick_index = device
+                            .storage
+                            .get_page_table(*ctx, device, level.chunks.descriptor(), dst_info)
                             .await;
-                        let mut request_batch_size = unsafe {
-                            request_batch_size.init(|r| {
-                                crate::data::fill_uninit(r, 1usize);
-                            })
-                        };
-                        let request_batch_size = &mut request_batch_size[0];
+                        let const_brick_table_brick_index =
+                            if let Some(const_brick_table_level) = const_brick_table_level {
+                                let brick_index = device
+                                    .storage
+                                    .get_page_table(
+                                        *ctx,
+                                        device,
+                                        const_brick_table_level.chunks.descriptor(),
+                                        dst_info,
+                                    )
+                                    .await;
+                                Some(brick_index)
+                            } else {
+                                None
+                            };
 
-                        let dst_info = DstBarrierInfo::from_semantics(
-                            Stage::COMPUTE_SHADER,
-                            Access::SHADER_READ,
-                        );
-
-                        let eep = ctx
-                            .submit(
-                                entry_exit_points
-                                    .chunks
-                                    .request_gpu(device.id, pos, dst_info),
-                            )
-                            .await;
-
-                        assert_eq!(tf.table.metadata.dimension_in_chunks()[0].raw, 1);
-                        let tf_data_gpu = ctx
-                            .submit(tf.table.chunks.request_scalar_gpu(device.id, dst_info))
-                            .await;
-
-                        let chunk_size = out_info.mem_dimensions.raw();
-                        let tf_data = tf.data();
-
-                        let mut lods = Vec::new();
-                        let mut lod_data = Vec::new();
-                        let const_brick_table_levels = const_brick_table
+                        let page_table_root = buffer_address(device, brick_index.buffer);
+                        let const_brick_table_page_table_root = const_brick_table_brick_index
                             .as_ref()
-                            .map(|t| t.levels.iter().map(|v| Some(v)).collect::<Vec<_>>())
-                            .unwrap_or(input.levels.iter().map(|_| None).collect::<Vec<_>>());
-                        for (level, const_brick_table_level) in
-                            input.levels.iter().zip(const_brick_table_levels)
-                        {
+                            .map(|i| buffer_address(device, i.buffer))
+                            .unwrap_or(BufferAddress::null());
+                        let const_brick_table_chunk_dim =
+                            if let Some(const_brick_table_level) = const_brick_table_level {
+                                const_brick_table_level.metadata.chunk_size.raw().into()
+                            } else {
+                                Vector::<D3, u32>::fill(0).into()
+                            };
+                        lod_data.push((brick_index, m_in, const_brick_table_brick_index));
+
+                        lods.push(LOD {
+                            page_table_root,
+                            dim: m_in.dimensions.raw().into(),
+                            chunk_dim: m_in.chunk_size.raw().into(),
+                            spacing: emd.spacing.into(),
+                            source_from_ray: std::array::from_fn(|index| {
+                                source_from_ray[0].at(index / 4 + 1, index % 4)
+                            }),
+                            const_brick_table_page_table_root,
+                            const_brick_table_chunk_dim,
+                            _padding: Default::default(),
+                        });
+                    }
+                    for (channel, additional_input) in inputs.iter().enumerate().skip(1) {
+                        for level in &additional_input.levels {
                             let m_in = level.metadata;
                             let emd = level.embedding_data;
-                            //let dim_in_bricks = m_in.dimension_in_chunks();
-
                             let brick_index = device
                                 .storage
                                 .get_page_table(*ctx, device, level.chunks.descriptor(), dst_info)
                                 .await;
-                            let const_brick_table_brick_index =
-                                if let Some(const_brick_table_level) = const_brick_table_level {
-                                    let brick_index = device
-                                        .storage
-                                        .get_page_table(
-                                            *ctx,
-                                            device,
-                                            const_brick_table_level.chunks.descriptor(),
-                                            dst_info,
-                                        )
-                                        .await;
-                                    Some(brick_index)
-                                } else {
-                                    None
-                                };
-
                             let page_table_root = buffer_address(device, brick_index.buffer);
-                            let const_brick_table_page_table_root = const_brick_table_brick_index
-                                .as_ref()
-                                .map(|i| buffer_address(device, i.buffer))
-                                .unwrap_or(BufferAddress::null());
-                            let const_brick_table_chunk_dim =
-                                if let Some(const_brick_table_level) = const_brick_table_level {
-                                    const_brick_table_level.metadata.chunk_size.raw().into()
-                                } else {
-                                    Vector::<D3, u32>::fill(0).into()
-                                };
-                            lod_data.push((brick_index, m_in, const_brick_table_brick_index));
-
+                            lod_data.push((brick_index, m_in, None));
                             lods.push(LOD {
                                 page_table_root,
                                 dim: m_in.dimensions.raw().into(),
                                 chunk_dim: m_in.chunk_size.raw().into(),
                                 spacing: emd.spacing.into(),
-                                const_brick_table_page_table_root,
-                                const_brick_table_chunk_dim,
+                                source_from_ray: std::array::from_fn(|index| {
+                                    source_from_ray[channel].at(index / 4 + 1, index % 4)
+                                }),
+                                const_brick_table_page_table_root: BufferAddress::null(),
+                                const_brick_table_chunk_dim: Vector::<D3, u32>::fill(0).into(),
                                 _padding: Default::default(),
                             });
                         }
+                    }
 
-                        let layout = Layout::array::<LOD>(lods.len()).unwrap();
-                        let flags = ash::vk::BufferUsageFlags::STORAGE_BUFFER
-                            | ash::vk::BufferUsageFlags::TRANSFER_DST;
+                    let layout = Layout::array::<LOD>(lods.len()).unwrap();
+                    let flags = ash::vk::BufferUsageFlags::STORAGE_BUFFER
+                        | ash::vk::BufferUsageFlags::TRANSFER_DST;
 
-                        let location = crate::storage::gpu::MemoryLocation::GpuOnly;
-                        let lod_data_gpu = TempRessource::new(
+                    let location = crate::storage::gpu::MemoryLocation::GpuOnly;
+                    let lod_data_gpu = TempRessource::new(
+                        device,
+                        ctx.submit(
+                            device
+                                .storage
+                                .request_allocate_raw(device, layout, flags, location),
+                        )
+                        .await,
+                    );
+
+                    let in_bytes: &[u8] = bytemuck::cast_slice(lods.as_slice());
+                    let in_ptr = in_bytes.as_ptr().cast();
+                    unsafe {
+                        crate::vulkan::memory::copy_to_gpu(
+                            *ctx,
                             device,
-                            ctx.submit(
-                                device
-                                    .storage
-                                    .request_allocate_raw(device, layout, flags, location),
-                            )
-                            .await,
-                        );
+                            in_ptr,
+                            layout,
+                            lod_data_gpu.buffer,
+                        )
+                        .await
+                    };
+                    let global_size = [1, chunk_size.y(), chunk_size.x()].into();
 
-                        let in_bytes: &[u8] = bytemuck::cast_slice(lods.as_slice());
-                        let in_ptr = in_bytes.as_ptr().cast();
-                        unsafe {
-                            crate::vulkan::memory::copy_to_gpu(
+                    // Actual rendering
+                    let timed_out = 'outer: loop {
+                        // Make requests visible
+                        ctx.submit(device.barrier(
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE | Access::SHADER_READ,
+                            ),
+                            DstBarrierInfo::from_semantics(
+                                Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                                Access::TRANSFER_READ | Access::SHADER_WRITE,
+                            ),
+                        ))
+                        .await;
+
+                        let iter = input
+                            .levels
+                            .iter()
+                            .map(|t| &t.inner)
+                            .zip(lod_data[..input.levels.len()].iter().map(|d| &d.0));
+                        let iter = iter.chain(
+                            inputs
+                                .iter()
+                                .skip(1)
+                                .flat_map(|input| input.levels.iter().map(|t| &t.inner))
+                                .zip(lod_data[input.levels.len()..].iter().map(|d| &d.0)),
+                        );
+                        let iter: Box<dyn Iterator<Item = _>> =
+                            if let Some(const_brick_table) = const_brick_table {
+                                Box::new(
+                                    iter.chain(
+                                        const_brick_table.levels.iter().map(|t| &t.inner).zip(
+                                            lod_data[..input.levels.len()]
+                                                .iter()
+                                                .map(|d| d.2.as_ref().unwrap()),
+                                        ),
+                                    ),
+                                )
+                            } else {
+                                Box::new(iter)
+                            };
+                        let tensors_and_pts = iter.collect::<Vec<_>>();
+
+                        let (request_result, ()) = futures::join!(
+                            request_table.download_and_insert(
                                 *ctx,
                                 device,
-                                in_ptr,
-                                layout,
-                                lod_data_gpu.buffer,
-                            )
-                            .await
-                        };
-                        let global_size = [1, chunk_size.y(), chunk_size.x()].into();
+                                tensors_and_pts,
+                                request_batch_size,
+                                in_preview,
+                                reset_state,
+                                Some(input.levels.len()),
+                            ),
+                            use_table.download_and_note_use(*ctx, device)
+                        );
 
-                        // Actual rendering
-                        let timed_out =
-                            'outer: loop {
-                                // Make requests visible
-                                ctx.submit(device.barrier(
-                                    SrcBarrierInfo::from_semantics(
-                                        Stage::COMPUTE_SHADER,
-                                        Access::SHADER_WRITE | Access::SHADER_READ,
-                                    ),
-                                    DstBarrierInfo::from_semantics(
-                                        Stage::TRANSFER | Stage::COMPUTE_SHADER,
-                                        Access::TRANSFER_READ | Access::SHADER_WRITE,
-                                    ),
-                                ))
-                                .await;
+                        // Make writes to the request table visible (including initialization)
+                        ctx.submit(device.barrier(
+                            SrcBarrierInfo::from_semantics(
+                                Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                                Access::TRANSFER_WRITE | Access::SHADER_WRITE,
+                            ),
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ | Access::SHADER_WRITE,
+                            ),
+                        ))
+                        .await;
 
-                                let iter = input
-                                    .levels
-                                    .iter()
-                                    .map(|t| &t.inner)
-                                    .zip(lod_data.iter().map(|d| &d.0));
-                                let iter: Box<dyn Iterator<Item = _>> =
-                                    if let Some(const_brick_table) = const_brick_table {
-                                        Box::new(iter.chain(
-                                            const_brick_table.levels.iter().map(|t| &t.inner).zip(
-                                                lod_data.iter().map(|d| d.2.as_ref().unwrap()),
-                                            ),
-                                        ))
-                                    } else {
-                                        Box::new(iter)
-                                    };
-                                let tensors_and_pts = iter.collect::<Vec<_>>();
+                        // Now first try a render pass to collect bricks to load (or just to finish the
+                        // rendering
+                        device.with_cmd_buffer(|cmd| {
+                            let mut descriptors: Vec<&dyn AsDescriptors> = vec![
+                                &gpu_brick_out,
+                                &eep,
+                                &*lod_data_gpu,
+                                &state_ray,
+                                &state_img,
+                                &state_depth,
+                            ];
+                            for transfer in &tf_data_gpu {
+                                descriptors.push(transfer);
+                            }
+                            descriptors.push(&state_previous);
+                            let descriptor_config = DescriptorConfig::from_vec(descriptors);
 
-                                let (request_result, ()) = futures::join!(
-                                    request_table.download_and_insert(
-                                        *ctx,
-                                        device,
-                                        tensors_and_pts,
-                                        request_batch_size,
-                                        in_preview,
-                                        reset_state,
-                                    ),
-                                    use_table.download_and_note_use(*ctx, device)
-                                );
-
-                                // Make writes to the request table visible (including initialization)
-                                ctx.submit(device.barrier(
-                                    SrcBarrierInfo::from_semantics(
-                                        Stage::TRANSFER | Stage::COMPUTE_SHADER,
-                                        Access::TRANSFER_WRITE | Access::SHADER_WRITE,
-                                    ),
-                                    DstBarrierInfo::from_semantics(
-                                        Stage::COMPUTE_SHADER,
-                                        Access::SHADER_READ | Access::SHADER_WRITE,
-                                    ),
-                                ))
-                                .await;
-
-                                // Now first try a render pass to collect bricks to load (or just to finish the
-                                // rendering
-                                device.with_cmd_buffer(|cmd| {
-                                    let descriptor_config = DescriptorConfig::new([
-                                        &gpu_brick_out,
-                                        &eep,
-                                        &*lod_data_gpu,
-                                        &state_ray,
-                                        &state_img,
-                                        &state_depth,
-                                        &tf_data_gpu,
-                                    ]);
-
-                                    let consts = PushConstants {
-                                        request_table: request_table_addr,
-                                        use_table: use_table_addr,
-                                        tf_min: tf_data.min,
-                                        tf_max: tf_data.max,
-                                        tf_len: tf_data.len,
-                                        out_mem_dim: chunk_size.into(),
-                                        oversampling_factor: config.oversampling_factor,
-                                        lod_coarseness,
-                                        reset_state: reset_state as u32,
-                                    };
-                                    reset_state = false;
-
-                                    unsafe {
-                                        let mut pipeline = pipeline.bind(cmd);
-
-                                        pipeline.push_constant(consts);
-                                        pipeline.write_descriptor_set(0, descriptor_config);
-                                        pipeline.dispatch3d(global_size);
-                                    }
-                                });
-
-                                match request_result {
-                                    RequestTableResult::Done => break 'outer false,
-                                    RequestTableResult::Timeout => break 'outer true,
-                                    RequestTableResult::Continue => {}
-                                }
+                            let consts = PushConstants {
+                                request_table: request_table_addr,
+                                use_table: use_table_addr,
+                                tf_min: transfer_data(0).min,
+                                tf_max: transfer_data(0).max,
+                                tf_len: transfer_data(0).len,
+                                tf_min_1: transfer_data(1).min,
+                                tf_max_1: transfer_data(1).max,
+                                tf_len_1: transfer_data(1).len,
+                                tf_min_2: transfer_data(2).min,
+                                tf_max_2: transfer_data(2).max,
+                                tf_len_2: transfer_data(2).len,
+                                tf_min_3: transfer_data(3).min,
+                                tf_max_3: transfer_data(3).max,
+                                tf_len_3: transfer_data(3).len,
+                                out_mem_dim: chunk_size.into(),
+                                oversampling_factor: config.oversampling_factor,
+                                lod_coarseness,
+                                reset_state: reset_state as u32,
+                                isosurface_value: config.isosurface_value,
+                                isosurface_opacity: config.isosurface_opacity,
+                                num_levels: input.levels.len() as u32,
+                                ray_box_extent: **ray_box_extent,
+                                ray_box_extent_padding: 0,
                             };
+                            reset_state = false;
 
-                        let new_state = match progress_state.unpack() {
-                            RaycastingState::Empty | RaycastingState::RenderingPreview => {
-                                if timed_out {
-                                    RaycastingState::RenderingPreview
-                                } else {
-                                    RaycastingState::PreviewDone
-                                }
+                            unsafe {
+                                let mut pipeline = pipeline.bind(cmd);
+
+                                pipeline.push_constant(consts);
+                                pipeline.write_descriptor_set(0, descriptor_config);
+                                pipeline.dispatch3d(global_size);
                             }
-                            RaycastingState::PreviewDone | RaycastingState::RenderingFull => {
-                                if timed_out {
-                                    RaycastingState::RenderingFull
-                                } else {
-                                    RaycastingState::Done
-                                }
+                        });
+
+                        match request_result {
+                            RequestTableResult::Done => break 'outer false,
+                            RequestTableResult::Timeout => break 'outer true,
+                            RequestTableResult::Continue => {}
+                        }
+                    };
+
+                    let new_state = match progress_state.unpack() {
+                        RaycastingState::Empty | RaycastingState::RenderingPreview => {
+                            if timed_out {
+                                RaycastingState::RenderingPreview
+                            } else {
+                                RaycastingState::PreviewDone
                             }
-                            RaycastingState::Done => RaycastingState::Done,
-                        };
-                        //println!("{:?} -> {:?}", progress_state.unpack(), new_state);
-                        *progress_state = new_state.into();
+                        }
+                        RaycastingState::PreviewDone | RaycastingState::RenderingFull => {
+                            if timed_out {
+                                RaycastingState::RenderingFull
+                            } else {
+                                RaycastingState::Done
+                            }
+                        }
+                        RaycastingState::Done => RaycastingState::Done,
+                    };
+                    //println!("{:?} -> {:?}", progress_state.unpack(), new_state);
+                    *progress_state = new_state.into();
 
-                        //println!(
-                        //    "Request table size ================ {:?}",
-                        //    &*request_batch_size
-                        //);
-                    }
-
-                    if progress_state.unpack() < RaycastingState::PreviewDone {
-                        global_progress_state.mark_preview_not_done();
-                    }
-
-                    let src_info =
-                        SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE);
-
-                    if matches!(progress_state.unpack(), RaycastingState::Done) {
-                        unsafe { gpu_brick_out.initialized(*ctx, src_info) };
-                    } else {
-                        unsafe {
-                            gpu_brick_out.initialized_version(
-                                *ctx,
-                                src_info,
-                                DataVersionType::Preview,
-                            )
-                        };
-                    }
-
-                    Ok(())
+                    //println!(
+                    //    "Request table size ================ {:?}",
+                    //    &*request_batch_size
+                    //);
                 }
-                .into()
-            },
-        ),
-    )
+
+                if progress_state.unpack() < RaycastingState::PreviewDone {
+                    global_progress_state.mark_preview_not_done();
+                }
+
+                let src_info =
+                    SrcBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_WRITE);
+
+                if matches!(progress_state.unpack(), RaycastingState::Done) {
+                    unsafe { gpu_brick_out.initialized(*ctx, src_info) };
+                } else {
+                    unsafe {
+                        gpu_brick_out.initialized_version(*ctx, src_info, DataVersionType::Preview)
+                    };
+                }
+
+                Ok(())
+            }
+            .into()
+        },
+    ))
+}
+
+#[cfg(test)]
+mod shader_tests {
+    use super::*;
+
+    #[test]
+    fn isosurface_variant_compiles_to_spirv_without_a_device() {
+        #[repr(C)]
+        #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
+        struct TestPushConstants {
+            request_table: BufferAddress,
+            use_table: BufferAddress,
+            out_mem_dim: Vector<D2, u32>,
+            lod_coarseness: f32,
+            oversampling_factor: f32,
+            tf_min: f32,
+            tf_max: f32,
+            tf_len: u32,
+            tf_min_1: f32,
+            tf_max_1: f32,
+            tf_len_1: u32,
+            tf_min_2: f32,
+            tf_max_2: f32,
+            tf_len_2: u32,
+            tf_min_3: f32,
+            tf_max_3: f32,
+            tf_len_3: u32,
+            reset_state: u32,
+            isosurface_value: f32,
+            isosurface_opacity: f32,
+            num_levels: u32,
+            ray_box_extent: Vector<D3, f32>,
+            ray_box_extent_padding: u32,
+        }
+
+        Shader::new(include_str!("raycaster.glsl"))
+            .push_const_block::<TestPushConstants>()
+            .define("NUM_CHANNELS", 1)
+            .define("USE_TABLE_SIZE", 2048)
+            .define("REQUEST_TABLE_SIZE", 2048)
+            .define("COMPOSITING_DVR", 1)
+            .define("SHADING_PHONG", 1)
+            .define("RENDER_ISOSURFACE", 1)
+            .define("INPUT_DTYPE", "float")
+            .build(shaderc::ShaderKind::Compute)
+            .expect("native isosurface shader must compile");
+    }
+
+    #[test]
+    fn multi_channel_volume_variants_compile_to_spirv_without_a_device() {
+        #[repr(C)]
+        #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
+        struct TestPushConstants {
+            request_table: BufferAddress,
+            use_table: BufferAddress,
+            out_mem_dim: Vector<D2, u32>,
+            lod_coarseness: f32,
+            oversampling_factor: f32,
+            tf_min: f32,
+            tf_max: f32,
+            tf_len: u32,
+            tf_min_1: f32,
+            tf_max_1: f32,
+            tf_len_1: u32,
+            tf_min_2: f32,
+            tf_max_2: f32,
+            tf_len_2: u32,
+            tf_min_3: f32,
+            tf_max_3: f32,
+            tf_len_3: u32,
+            reset_state: u32,
+            isosurface_value: f32,
+            isosurface_opacity: f32,
+            num_levels: u32,
+            ray_box_extent: Vector<D3, f32>,
+            ray_box_extent_padding: u32,
+        }
+
+        for channels in 2..=4 {
+            for placed in [false, true] {
+                let shader = Shader::new(include_str!("raycaster.glsl"))
+                    .push_const_block::<TestPushConstants>()
+                    .define("NUM_CHANNELS", channels)
+                    .define("USE_TABLE_SIZE", 2048)
+                    .define("REQUEST_TABLE_SIZE", 2048)
+                    .define("COMPOSITING_DVR", 1)
+                    .define("SHADING_NONE", 1)
+                    .define("RENDER_VOLUME", 1)
+                    .define("INPUT_DTYPE", "float");
+                let shader = if placed {
+                    shader.define("PLACED_SCENE", 1)
+                } else {
+                    shader
+                };
+                shader
+                    .build(shaderc::ShaderKind::Compute)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "native {channels}-channel placed={placed} volume shader must compile: {error}"
+                        )
+                    });
+            }
+        }
+    }
 }

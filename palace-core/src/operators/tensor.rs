@@ -1,5 +1,6 @@
 use std::hash::Hash;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use itertools::Itertools as _;
@@ -291,6 +292,55 @@ impl<D: DynDimension, E: Element + Identify> TensorOperator<D, StaticElementType
 
                     // Safety: slot and values are of the exact same size. Thus all values are
                     // initialized.
+                    unsafe { out.initialized(*ctx) };
+                    Ok(())
+                }
+                .into()
+            },
+        ))
+    }
+
+    /// Construct immutable tensor storage shared with a sendable owner while retaining an
+    /// explicit content identity. This is useful at a dedicated renderer-thread boundary: the
+    /// request can move an `Arc` without copying a large label volume, and repeated operators
+    /// with the same caller-guaranteed identity reuse Palace's CPU/GPU storage.
+    pub fn from_arc_with_id(
+        size: Vector<D, GlobalCoordinate>,
+        values: Arc<[E]>,
+        id: id::Id,
+    ) -> Result<TensorOperator<D, StaticElementType<E>>, crate::Error> {
+        let m = TensorMetaData {
+            dimensions: size.clone(),
+            chunk_size: size
+                .map(LocalCoordinate::interpret_as)
+                .map(|v| v.max(1.into())),
+        };
+        let n_elem = size.hmul();
+        if n_elem != values.len() {
+            return Err(format!(
+                "Tensor ({}) and data ({}) size do not match",
+                n_elem,
+                values.len()
+            )
+            .into());
+        }
+        Ok(TensorOperator::with_state(
+            op_descriptor!(),
+            Default::default(),
+            m,
+            DataParamWithExternalId(values, id),
+            move |ctx, _, _, values| {
+                async move {
+                    let mut out = ctx
+                        .submit(ctx.alloc_slot_num_elements(ChunkIndex(0), values.len()))
+                        .await
+                        .unwrap();
+                    let mut out_data = &mut *out;
+                    let values: &[E] = &values;
+                    ctx.submit(ctx.spawn_compute(move || {
+                        crate::data::write_slice_uninit(&mut out_data, values);
+                    }))
+                    .await;
                     unsafe { out.initialized(*ctx) };
                     Ok(())
                 }

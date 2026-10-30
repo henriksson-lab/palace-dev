@@ -567,6 +567,7 @@ pub fn render_slice<E: ElementType>(
                             request_batch_size,
                             true,
                             false,
+                            None,
                         ),
                         use_table.download_and_note_use(*ctx, device)
                     );

@@ -413,6 +413,88 @@ pub fn encode_rgba(frame: &RgbaFrame) -> Vec<u8> {
     encode_rgba_png(frame.width, frame.height, &frame.pixels)
 }
 
+/// Encode a CPU-resident frame as lossless WebP for browser transport.
+///
+/// Volume-rendered colour is continuous-tone data and lossless WebP is generally much smaller
+/// than PNG while retaining the exact RGBA bytes. Callers can therefore reduce wire and base64
+/// work without changing scientific display values.
+pub fn encode_rgba_webp(frame: &RgbaFrame) -> Result<Vec<u8>, String> {
+    encode_rgba_webp_parts(frame.width, frame.height, &frame.pixels)
+}
+
+/// Lossless WebP encoding for an already validated tightly packed RGBA surface.
+pub fn encode_rgba_webp_parts(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|width| width.checked_mul(height as usize))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "WebP frame dimensions overflow usize".to_owned())?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err(format!(
+            "WebP RGBA frame has {} bytes; {width}×{height} requires {expected}",
+            pixels.len()
+        ));
+    }
+    let mut encoded = Vec::new();
+    image_webp::WebPEncoder::new(&mut encoded)
+        .encode(pixels, width, height, image_webp::ColorType::Rgba8)
+        .map_err(|error| format!("lossless WebP encoding failed: {error}"))?;
+    Ok(encoded)
+}
+
+/// Encode an RGBA frame with libwebp's lossy encoder.
+///
+/// This is intentionally a transport-only primitive for short-lived interactive previews. The
+/// settled renderer continues to use [`encode_rgba_webp_parts`], preserving exact display bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn encode_rgba_webp_lossy_parts(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    quality: f32,
+) -> Result<Vec<u8>, String> {
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|width| width.checked_mul(height as usize))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "WebP frame dimensions overflow usize".to_owned())?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err(format!(
+            "WebP RGBA frame has {} bytes; {width}×{height} requires {expected}",
+            pixels.len()
+        ));
+    }
+    if !quality.is_finite() || !(0.0..=100.0).contains(&quality) {
+        return Err("lossy WebP quality must be finite and in 0..=100".into());
+    }
+    let mut config = webp::WebPConfig::new()
+        .map_err(|_| "libwebp could not initialize an encoder configuration".to_owned())?;
+    config.lossless = 0;
+    config.quality = quality;
+    // Method zero is libwebp's explicitly documented fast path. Interactive frames are
+    // supersedable; spending tens of milliseconds searching for a smaller bitstream increases
+    // both latency and stale work.
+    config.method = 0;
+    config.pass = 1;
+    config.segments = 1;
+    config.thread_level = 1;
+    config.alpha_quality = 70;
+    webp::Encoder::from_rgba(pixels, width, height)
+        .encode_advanced(&config)
+        .map(|memory| memory.to_vec())
+        .map_err(|error| format!("lossy WebP encoding failed: {error:?}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn encode_rgba_webp_lossy_parts(
+    _width: u32,
+    _height: u32,
+    _pixels: &[u8],
+    _quality: f32,
+) -> Result<Vec<u8>, String> {
+    Err("lossy WebP encoding is unavailable on wasm32".into())
+}
+
 /// Encodes all surfaces supplied by one completed render request.
 ///
 /// The PNG is intentionally colour-only. A genuine first-opacity attachment travels beside it
@@ -519,17 +601,26 @@ async fn read_rgba_versioned<'cref, 'inv: 'cref, 'op: 'inv>(
     }
 
     let chunk_id = input.metadata.chunk_index(&Vector::fill(0.into()));
-    let img = ctx.submit(input.chunks.request(chunk_id)).await;
+    let device = ctx.first_device();
+    // Read the completed frame directly into its owned transport allocation. Asking Palace for a
+    // CPU chunk first would allocate/cache a second full frame, copy staging into it, then copy it
+    // again into `RgbaFrame`. The frame server cannot borrow runtime storage across requests, so
+    // that intermediate cache has no reuse value.
+    let img = ctx
+        .submit(input.chunks.request_gpu(
+            device.id,
+            chunk_id,
+            DstBarrierInfo::from_semantics(Stage::TRANSFER, Access::TRANSFER_READ),
+        ))
+        .await;
     let version = img.version;
-
-    let data = img
-        .into_iter()
-        .map(|v| {
-            let res: [u8; 4] = (*v).into();
-            res
-        })
-        .flatten()
-        .collect::<Vec<_>>();
+    let byte_count = m.dimensions.hmul() * std::mem::size_of::<Vector<D4, u8>>();
+    let layout = std::alloc::Layout::array::<u8>(byte_count)?;
+    let mut data = vec![0_u8; byte_count];
+    // `copy_to_cpu` writes the complete requested layout after waiting for the transfer fence.
+    unsafe {
+        copy_to_cpu(ctx, device, img.buffer, layout, data.as_mut_ptr().cast()).await;
+    }
     Ok((
         RgbaFrame::new(m.dimensions.raw().x(), m.dimensions.raw().y(), data)?,
         version,
@@ -627,9 +718,12 @@ pub fn read<'cref, 'inv: 'cref, 'op: 'inv>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::encode_rgba_webp_lossy_parts;
     use super::{
         encode_attachments, encode_portable_frame_attachments, encode_portable_frame_color,
-        encode_ray_distance_pfm, encode_rgba_png, FrameAttachments, RayDistanceFrame, RgbaFrame,
+        encode_ray_distance_pfm, encode_rgba_png, encode_rgba_webp_parts, FrameAttachments,
+        RayDistanceFrame, RgbaFrame,
     };
     use std::{
         fs,
@@ -670,6 +764,37 @@ mod tests {
         assert_eq!(info.width, 2);
         assert_eq!(info.height, 1);
         assert_eq!(&output[..info.buffer_size()], &pixels);
+    }
+
+    #[test]
+    fn encodes_a_lossless_rgba_webp_in_memory() {
+        let pixels = [10, 20, 30, 255, 40, 50, 60, 128];
+        let encoded = encode_rgba_webp_parts(2, 1, &pixels).unwrap();
+        assert_eq!(&encoded[..4], b"RIFF");
+        assert_eq!(&encoded[8..12], b"WEBP");
+
+        let reader = std::io::BufReader::new(std::io::Cursor::new(encoded));
+        let mut decoder = image_webp::WebPDecoder::new(reader).unwrap();
+        assert_eq!(decoder.dimensions(), (2, 1));
+        assert!(decoder.has_alpha());
+        assert!(!decoder.is_lossy());
+        let mut output = vec![0; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut output).unwrap();
+        assert_eq!(output, pixels);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn encodes_a_lossy_rgba_webp_for_interactive_transport() {
+        let pixels = [10, 20, 30, 255, 220, 180, 60, 255];
+        let encoded = encode_rgba_webp_lossy_parts(2, 1, &pixels, 78.0).unwrap();
+        assert_eq!(&encoded[..4], b"RIFF");
+        assert_eq!(&encoded[8..12], b"WEBP");
+
+        let reader = std::io::BufReader::new(std::io::Cursor::new(encoded));
+        let mut decoder = image_webp::WebPDecoder::new(reader).unwrap();
+        assert_eq!(decoder.dimensions(), (2, 1));
+        assert!(decoder.is_lossy());
     }
 
     #[test]
