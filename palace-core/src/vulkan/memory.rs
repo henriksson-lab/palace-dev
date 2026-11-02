@@ -213,6 +213,8 @@ impl BufferStash {
 
 pub struct TransferManager {
     transfer_count: Cell<usize>,
+    cpu_to_gpu_copies: Rc<Cell<u64>>,
+    cpu_to_gpu_bytes: Rc<Cell<u64>>,
     op_id: OperatorId,
     running: Rc<RefCell<Map<(DataId, DataLocation), TaskId>>>,
 }
@@ -221,10 +223,20 @@ impl Default for TransferManager {
     fn default() -> Self {
         Self {
             transfer_count: Cell::new(0),
+            cpu_to_gpu_copies: Default::default(),
+            cpu_to_gpu_bytes: Default::default(),
             op_id: OperatorId::new("builtin::transfer_mgr"),
             running: Default::default(),
         }
     }
+}
+
+/// Actual CPU-to-GPU copy commands executed by one Palace resolve. Cache hits and coalesced
+/// in-flight requests do not increment these counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransferStats {
+    pub cpu_to_gpu_copies: u64,
+    pub cpu_to_gpu_bytes: u64,
 }
 
 struct SendPointerMut<T>(*mut T);
@@ -257,6 +269,13 @@ pub enum TransferTaskResult<'cref> {
 }
 
 impl TransferManager {
+    pub fn stats(&self) -> TransferStats {
+        TransferStats {
+            cpu_to_gpu_copies: self.cpu_to_gpu_copies.get(),
+            cpu_to_gpu_bytes: self.cpu_to_gpu_bytes.get(),
+        }
+    }
+
     pub fn next_id(&self) -> TaskId {
         let count = self.transfer_count.get();
         self.transfer_count.set(count + 1);
@@ -297,10 +316,14 @@ impl TransferManager {
         source: crate::storage::cpu::RawReadHandle<'cref, A>,
     ) -> TransferTaskResult<'cref> {
         let transfer_task_key = (source.id(), DataLocation::GPU(device.id));
+        let cpu_to_gpu_copies = Rc::clone(&self.cpu_to_gpu_copies);
+        let cpu_to_gpu_bytes = Rc::clone(&self.cpu_to_gpu_bytes);
         self.supply_transfer_task(ctx, transfer_task_key, async move {
             let key = source.id();
 
             let layout = source.info.layout;
+            cpu_to_gpu_copies.set(cpu_to_gpu_copies.get().saturating_add(1));
+            cpu_to_gpu_bytes.set(cpu_to_gpu_bytes.get().saturating_add(layout.size() as u64));
             let desc = DataDescriptor {
                 id: key,
                 longevity: source.info.data_longevity,

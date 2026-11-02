@@ -493,6 +493,12 @@ impl ScalarTransfer {
 }
 
 impl PersistentFrameRenderer {
+    /// Cumulative physical CPU-to-GPU copies from the persistent Palace runtime. Callers should
+    /// snapshot this around a render and attribute the delta to their immutable scene revision.
+    pub fn transfer_stats(&self) -> palace_core::vulkan::memory::TransferStats {
+        self.runtime.transfer_stats()
+    }
+
     /// Create a renderer with Palace-managed CPU and GPU storage budgets.
     pub fn new(storage_size: usize, gpu_storage_size: u64) -> Result<Self, FrameError> {
         Self::with_dataset_capacity(storage_size, gpu_storage_size, 32)

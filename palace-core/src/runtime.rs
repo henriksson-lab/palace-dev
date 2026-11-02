@@ -348,6 +348,7 @@ impl<'a> RunTimeBuilder<'a> {
             max_parallel_tasks: self.max_parallel_tasks,
             max_requests_per_task: self.max_requests_per_task,
             portable_operator_recorder: self.portable_operator_recorder,
+            transfer_stats: Default::default(),
         })
     }
 }
@@ -363,6 +364,7 @@ pub struct RunTime {
     max_parallel_tasks: usize,
     max_requests_per_task: usize,
     portable_operator_recorder: Option<Box<dyn crate::gpu::PortableOperatorRecorder>>,
+    transfer_stats: crate::vulkan::memory::TransferStats,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -401,6 +403,13 @@ impl RunTime {
             .values()
             .map(|v| v.id)
             .collect()
+    }
+
+    /// Cumulative copies actually submitted by completed resolves. This intentionally lives on
+    /// the persistent runtime rather than an operator graph so callers can attribute deltas to
+    /// semantic scene revisions without guessing from cache keys.
+    pub fn transfer_stats(&self) -> crate::vulkan::memory::TransferStats {
+        self.transfer_stats
     }
 
     pub fn resolve<
@@ -458,6 +467,7 @@ impl RunTime {
         };
 
         let res = executor.resolve(|ctx| task(ctx, &&()));
+        let resolve_transfers = executor.transfer_manager.stats();
 
         if save_task_stream {
             crate::task_graph::save_task_stream(
@@ -466,6 +476,15 @@ impl RunTime {
             );
         }
 
+        drop(executor);
+        self.transfer_stats.cpu_to_gpu_copies = self
+            .transfer_stats
+            .cpu_to_gpu_copies
+            .saturating_add(resolve_transfers.cpu_to_gpu_copies);
+        self.transfer_stats.cpu_to_gpu_bytes = self
+            .transfer_stats
+            .cpu_to_gpu_bytes
+            .saturating_add(resolve_transfers.cpu_to_gpu_bytes);
         res
     }
 }
