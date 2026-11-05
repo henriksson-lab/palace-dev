@@ -1152,6 +1152,11 @@ fn raycast_impl<E: ElementType>(
                                 .define(config.shading.define_name(), 1)
                                 .define("INPUT_DTYPE", dtype.glsl_type())
                                 .ext(dtype.glsl_ext());
+                            let s = if device.subgroup_feedback() {
+                                s.define("COALESCE_FEEDBACK", 1)
+                            } else {
+                                s
+                            };
                             let s = if *placed_scene {
                                 s.define("PLACED_SCENE", 1)
                             } else {
@@ -1351,6 +1356,19 @@ fn raycast_impl<E: ElementType>(
                     };
                     let global_size = [1, chunk_size.y(), chunk_size.x()].into();
 
+                    let profile_queries = if crate::raycast_profile::enabled() {
+                        Some(
+                            device
+                                .request_state((ctx.current_op().inner(), pos.0), |device, _| {
+                                    crate::raycast_profile::create_queries(device, ())
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
+                    // If output storage was evicted independently of the ray-state buffers,
+                    // one dispatch must reconstruct it even when feedback is already empty.
+                    let mut output_needs_restore = reuse_res.new;
                     // Actual rendering
                     let timed_out = 'outer: loop {
                         // Make requests visible
@@ -1407,6 +1425,9 @@ fn raycast_impl<E: ElementType>(
                             use_table.download_and_note_use(*ctx, device)
                         );
 
+                        if let Some(queries) = &profile_queries {
+                            queries.collect(device);
+                        }
                         // Make writes to the request table visible (including initialization)
                         ctx.submit(device.barrier(
                             SrcBarrierInfo::from_semantics(
@@ -1419,6 +1440,12 @@ fn raycast_impl<E: ElementType>(
                             ),
                         ))
                         .await;
+
+                        // Empty feedback confirms the preceding dispatch completed this tile.
+                        // Keep that output instead of dispatching every finished ray once again.
+                        if request_result == RequestTableResult::Done && !output_needs_restore {
+                            break 'outer false;
+                        }
 
                         // Now first try a render pass to collect bricks to load (or just to finish the
                         // rendering
@@ -1465,14 +1492,22 @@ fn raycast_impl<E: ElementType>(
                             reset_state = false;
 
                             unsafe {
+                                let raw_cmd = cmd.raw();
                                 let mut pipeline = pipeline.bind(cmd);
 
                                 pipeline.push_constant(consts);
                                 pipeline.write_descriptor_set(0, descriptor_config);
+                                if let Some(queries) = &profile_queries {
+                                    queries.begin(device, raw_cmd);
+                                }
                                 pipeline.dispatch3d(global_size);
+                                if let Some(queries) = &profile_queries {
+                                    queries.end(device, raw_cmd);
+                                }
                             }
                         });
 
+                        output_needs_restore = false;
                         match request_result {
                             RequestTableResult::Done => break 'outer false,
                             RequestTableResult::Timeout => break 'outer true,
@@ -1606,7 +1641,8 @@ mod shader_tests {
         }
 
         for channels in 2..=4 {
-            for placed in [false, true] {
+            for (placed, coalesced) in [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let shader = Shader::new(include_str!("raycaster.glsl"))
                     .push_const_block::<TestPushConstants>()
                     .define("NUM_CHANNELS", channels)
@@ -1621,11 +1657,16 @@ mod shader_tests {
                 } else {
                     shader
                 };
+                let shader = if coalesced {
+                    shader.define("COALESCE_FEEDBACK", 1)
+                } else {
+                    shader
+                };
                 shader
                     .build(shaderc::ShaderKind::Compute)
                     .unwrap_or_else(|error| {
                         panic!(
-                            "native {channels}-channel placed={placed} volume shader must compile: {error}"
+                            "native {channels}-channel placed={placed} coalesced={coalesced} volume shader must compile: {error}"
                         )
                     });
             }

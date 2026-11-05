@@ -23,12 +23,12 @@ use palace_core::{
     operators::{
         self,
         raycaster::{
-            CameraState, CompositingMode, RaycasterConfig, entry_exit_points, raycast,
-            raycast_multi, raycast_multi_placed,
+            entry_exit_points, raycast, raycast_multi, raycast_multi_placed, CameraState,
+            CompositingMode, RaycasterConfig,
         },
-        rechunk::{ChunkSize, rechunk},
-        slice::{Range, slice_and_squash_embedded},
-        sliceviewer::{RenderConfig2D, render_slice, slice_projection_mat},
+        rechunk::{rechunk, ChunkSize},
+        slice::{slice_and_squash_embedded, Range},
+        sliceviewer::{render_slice, slice_projection_mat, RenderConfig2D},
         tensor::{LODTensorOperator, LODVolumeOperator, TensorOperator},
     },
     runtime::{Deadline, RunTime},
@@ -2671,14 +2671,12 @@ mod tests {
             [transformed[0], transformed[1], transformed[2]],
             [33.0, 21.0, 8.0]
         );
-        assert!(
-            ScalarPlacement::new([
-                [-1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ])
-            .is_err()
-        );
+        assert!(ScalarPlacement::new([
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        .is_err());
     }
 
     #[test]
@@ -2737,26 +2735,22 @@ mod tests {
     #[test]
     fn camera_controls_reject_nonfinite_or_unbounded_input() {
         assert!(CameraControls::default().validate().is_ok());
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: None,
-                orbit_delta: [10_001, 0],
-                zoom: 1.0,
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            CameraControls {
-                focus_xyz: None,
-                orientation: None,
-                orbit_delta: [0, 0],
-                zoom: f32::NAN,
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [10_001, 0],
+            zoom: 1.0,
+        }
+        .validate()
+        .is_err());
+        assert!(CameraControls {
+            focus_xyz: None,
+            orientation: None,
+            orbit_delta: [0, 0],
+            zoom: f32::NAN,
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -2800,22 +2794,18 @@ mod tests {
         for axis in 0..3 {
             assert!((from_eye[axis] / distance - basis.forward[axis]).abs() < 1e-5);
         }
-        assert!(
-            CameraControls {
-                focus_xyz: Some([1.01, 0.5, 0.5]),
-                ..controls
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            CameraControls {
-                focus_xyz: Some([f32::NAN, 0.5, 0.5]),
-                ..controls
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(CameraControls {
+            focus_xyz: Some([1.01, 0.5, 0.5]),
+            ..controls
+        }
+        .validate()
+        .is_err());
+        assert!(CameraControls {
+            focus_xyz: Some([f32::NAN, 0.5, 0.5]),
+            ..controls
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -3118,13 +3108,12 @@ mod tests {
             .ray_distance()
             .expect("raycaster must provide the paired distance surface");
         assert_eq!((depth.width(), depth.height()), (16, 12));
-        assert!(
-            depth
-                .distances()
-                .iter()
-                .all(|distance| (distance.is_finite() && *distance >= 0.0)
-                    || *distance == f32::INFINITY)
-        );
+        assert!(depth
+            .distances()
+            .iter()
+            .all(
+                |distance| (distance.is_finite() && *distance >= 0.0) || *distance == f32::INFINITY
+            ));
         assert!(
             depth
                 .distances()
@@ -3197,16 +3186,14 @@ mod tests {
             }
         }
         // The pixel bound is still enforced without opening anything.
-        assert!(
-            camera_ray_for_geometry(
-                dimensions,
-                spacing,
-                frame_size,
-                CameraControls::default(),
-                [21, 0]
-            )
-            .is_err()
-        );
+        assert!(camera_ray_for_geometry(
+            dimensions,
+            spacing,
+            frame_size,
+            CameraControls::default(),
+            [21, 0]
+        )
+        .is_err());
     }
 
     /// Fitting the camera once per frame must not change a single ray.

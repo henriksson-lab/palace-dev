@@ -143,6 +143,7 @@ impl<'a> ChunkFeedbackTable<'a> {
         let mut request_table_cpu = vec![0u64; num_elements];
         let request_table_cpu_bytes: &mut [u8] =
             bytemuck::cast_slice_mut(request_table_cpu.as_mut_slice());
+        let profile_started = crate::raycast_profile::start();
         unsafe {
             crate::vulkan::memory::copy_to_cpu(
                 ctx,
@@ -154,6 +155,7 @@ impl<'a> ChunkFeedbackTable<'a> {
             .await
         };
 
+        crate::raycast_profile::feedback(profile_started);
         let to_request_linear = request_table_cpu
             .into_iter()
             .filter(|v| *v != FeedbackTableElement::max_value())
@@ -338,7 +340,9 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
                 DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ),
             )
         });
+        let profile_started = crate::raycast_profile::start();
         let requested_bricks = ctx.submit(ctx.group(to_request)).await;
+        crate::raycast_profile::source(profile_started, batch.len());
 
         for (chunk, tqv) in requested_bricks.into_iter().zip(batch.iter()) {
             pos_and_chunk

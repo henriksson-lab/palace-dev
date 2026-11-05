@@ -444,6 +444,7 @@ pub struct DeviceContext {
     physical_device_memory_properties: vk::PhysicalDeviceMemoryProperties,
     physical_device_properties: vk::PhysicalDeviceProperties,
     physical_device_properties_13: vk::PhysicalDeviceVulkan13Properties<'static>,
+    subgroup_feedback: bool,
     queue_family_index: u32,
     queue_count: u32,
 
@@ -574,8 +575,10 @@ impl DeviceContext {
 
             let mut physical_device_properties_13 =
                 ash::vk::PhysicalDeviceVulkan13Properties::default();
+            let mut subgroup_properties = vk::PhysicalDeviceSubgroupProperties::default();
             let mut props2 = ash::vk::PhysicalDeviceProperties2::default()
-                .push_next(&mut physical_device_properties_13);
+                .push_next(&mut physical_device_properties_13)
+                .push_next(&mut subgroup_properties);
 
             instance.get_physical_device_properties2(physical_device, &mut props2);
 
@@ -614,6 +617,13 @@ impl DeviceContext {
                 physical_device_memory_properties,
                 physical_device_properties,
                 physical_device_properties_13,
+                subgroup_feedback: subgroup_properties
+                    .supported_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE)
+                    && subgroup_properties
+                        .supported_operations
+                        .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::VOTE)
+                    && std::env::var_os("PALACE_SCALAR_FEEDBACK").is_none(),
                 queue_family_index,
                 queue_count,
 
@@ -650,6 +660,12 @@ impl DeviceContext {
     ) -> Result<&'a T, crate::Error> {
         let id = ResourceId::new();
         self.vulkan_states.get(id, self, data, init)
+    }
+
+    /// Identical feedback within an active compute subgroup can use one atomic insertion.
+    /// PALACE_SCALAR_FEEDBACK provides a reference path for diagnostics and pixel comparisons.
+    pub fn subgroup_feedback(&self) -> bool {
+        self.subgroup_feedback
     }
 
     pub fn physical_device_properties(&self) -> &vk::PhysicalDeviceProperties {

@@ -4,6 +4,11 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
+#ifdef COALESCE_FEEDBACK
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#endif
+
 #include <util.glsl>
 #include <hash.glsl>
 #include <sample.glsl>
@@ -613,8 +618,11 @@ void main()
                                 );
                                 try_insert_into_hash_table(
                                     request_table.values, REQUEST_TABLE_SIZE, query_value);
+                                // Request the other channels at this same ray position now,
+                                // rather than serializing one channel per GPU feedback round.
+                                // Nothing is composited until all required samples are resident.
                                 additional_missing = true;
-                                break;
+                                continue;
                             }
                             if(additional_sample_states[channel - 1u].result == SAMPLE_RES_OUTSIDE) {
                                 sample_colors[channel] = u8vec4(0);
@@ -715,6 +723,9 @@ void main()
                     output_data.values[gID] = state_color;
                 }
             } else {
+                // The colour output can be evicted independently of retained ray state.
+                // A reconstruction dispatch must restore already finished rays as well.
+                output_data.values[gID] = state_color;
                 state_depth.values[gID] = ray_distance >= 0.0 && !isnan(ray_distance)
                     ? ray_distance
                     : uintBitsToFloat(0x7F800000u);

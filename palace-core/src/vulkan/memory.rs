@@ -492,6 +492,7 @@ pub async unsafe fn copy_to_gpu<'cref, 'inv>(
     }))
     .await;
 
+    crate::raycast_profile::record_upload(layout.size() as u64);
     device.with_cmd_buffer(|cmd| {
         let copy_info = vk::BufferCopy::default().size(layout.size() as _);
         unsafe {

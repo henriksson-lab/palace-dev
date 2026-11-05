@@ -23,9 +23,23 @@ uint hash(uint64_t k) {
 
 #define MAX_TRIES 5
 #define EMPTY 0xffffffffffffffffL
+// Preserve every distinct request/use address. Only identical active lanes elect a writer;
+// divergent addresses retain the original atomic path. Compare two u32s to avoid requiring
+// subgroup extended-type support for u64 (the hash itself still uses native int64 atomics).
+#ifdef COALESCE_FEEDBACK
+bool feedback_lane_writes(uint64_t value) {
+    bool equal_value = subgroupAllEqual(uvec2(uint(value), uint(value >> 32u)));
+    if(equal_value) { return subgroupElect(); }
+    return true;
+}
+#else
+bool feedback_lane_writes(uint64_t value) { return true; }
+#endif
+
 #define try_insert_into_hash_table(table, size_expr, value_expr) {\
     uint64_t value = (value_expr);\
     uint size = (size_expr);\
+    if(feedback_lane_writes(value)) {\
     uint pos = hash(value)%size;\
     /* Perform linear probing with a maximum of MAX_TRIES tries*/\
     for(uint i = 0; i<MAX_TRIES; ++i) {\
@@ -35,6 +49,7 @@ uint hash(uint64_t k) {
             /* The insert was either successful or already present at the location, so we are done.*/\
             break;\
         }\
+    }\
     }\
 }
 #endif //GLSL_HASH

@@ -431,6 +431,7 @@ impl ZarrSourceState {
                                 let (staging_buf, chunk_handle) = res?;
                                 let handle = chunk_handle.into_main_handle(&device);
 
+                                palace_core::raycast_profile::record_upload(handle.size);
                                 device.with_cmd_buffer(|cmd| {
                                     let copy_info =
                                         vk::BufferCopy::default().size(handle.size as _);

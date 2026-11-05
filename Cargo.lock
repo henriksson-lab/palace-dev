@@ -371,13 +371,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blockflow-label-edit"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2502,18 +2495,18 @@ dependencies = [
 name = "newvolim-protocol"
 version = "0.1.0"
 dependencies = [
- "blockflow-label-edit",
- "ngff-label-map",
  "rmp-serde",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "newvolim-render"
 version = "0.1.0"
 dependencies = [
+ "newvolim-protocol",
  "newvolim-scene",
  "serde",
 ]
@@ -2522,16 +2515,7 @@ dependencies = [
 name = "newvolim-scene"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "newvolim-protocol",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ngff-label-map"
-version = "0.1.0"
-dependencies = [
  "serde",
  "serde_json",
 ]
