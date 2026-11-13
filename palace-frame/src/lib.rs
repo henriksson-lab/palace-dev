@@ -24,7 +24,7 @@ use palace_core::{
         self,
         raycaster::{
             entry_exit_points, raycast, raycast_multi, raycast_multi_placed, CameraState,
-            CompositingMode, RaycasterConfig,
+            CompositingMode, RaycastQuality, RaycasterConfig,
         },
         rechunk::{rechunk, ChunkSize},
         slice::{slice_and_squash_embedded, Range},
@@ -400,6 +400,8 @@ impl PersistentRefineResult {
 pub struct ProgressiveFramePolicy {
     pub frame_duration: Duration,
     pub read_depth: bool,
+    /// Stop at a complete coarse preview. Full refinement is requested separately after motion.
+    pub preview_only: bool,
 }
 
 impl Default for ProgressiveFramePolicy {
@@ -407,6 +409,7 @@ impl Default for ProgressiveFramePolicy {
         Self {
             frame_duration: Duration::from_millis(10),
             read_depth: true,
+            preview_only: false,
         }
     }
 }
@@ -477,6 +480,7 @@ impl ScalarTransfer {
             ScalarRenderMode::Isosurface { value } => (RenderMode::Isosurface, value),
         };
         Ok(CameraRenderOptions {
+            preview_only: false,
             shading: if render_mode == RenderMode::Isosurface {
                 Shading::Phong
             } else {
@@ -794,8 +798,16 @@ impl PersistentFrameRenderer {
         options: CameraRenderOptions,
         policy: ProgressiveFramePolicy,
     ) -> Result<PersistentRenderResult, FrameError> {
-        let (frame, timings) =
-            self.local_zarr_frame(root, selection, frame_size, controls, options)?;
+        let (frame, timings) = self.local_zarr_frame(
+            root,
+            selection,
+            frame_size,
+            controls,
+            CameraRenderOptions {
+                preview_only: policy.preview_only,
+                ..options
+            },
+        )?;
         let deadline = Deadline::for_frame_duration(Instant::now(), policy.frame_duration);
         let mut rendered = render_frame_attachments_with_runtime_versioned(
             &mut self.runtime,
@@ -940,6 +952,7 @@ impl PersistentFrameRenderer {
         frame_size: FrameSize,
         controls: CameraControls,
         transfers: Vec<ScalarTransfer>,
+        preview_only: bool,
     ) -> Result<
         (
             palace_core::operators::tensor::FrameOperator,
@@ -965,8 +978,13 @@ impl PersistentFrameRenderer {
         }
         let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
         let frame_started = Instant::now();
-        let frame =
-            render_dynamic_volumes_with_camera_frame(volumes, frame_size, controls, transfers)?;
+        let frame = render_dynamic_volumes_with_camera_frame(
+            volumes,
+            frame_size,
+            controls,
+            transfers,
+            preview_only,
+        )?;
         Ok((
             frame,
             PersistentRenderTimings {
@@ -1067,7 +1085,10 @@ impl PersistentFrameRenderer {
             Some(selection),
             frame_size,
             controls,
-            transfer.camera_options()?,
+            CameraRenderOptions {
+                preview_only: policy.preview_only,
+                ..transfer.camera_options()?
+            },
         )?;
         let overlay_started = Instant::now();
         let colour = composite_native_scene_overlays(
@@ -1141,8 +1162,13 @@ impl PersistentFrameRenderer {
         mask_camera: Option<CameraRayBasis>,
         policy: ProgressiveFramePolicy,
     ) -> Result<PersistentRenderResult, FrameError> {
-        let (raycast, mut timings) =
-            self.local_zarr_multi_channel_frame(sources, frame_size, controls, transfers)?;
+        let (raycast, mut timings) = self.local_zarr_multi_channel_frame(
+            sources,
+            frame_size,
+            controls,
+            transfers,
+            policy.preview_only,
+        )?;
         let deadline = Deadline::for_frame_duration(Instant::now(), policy.frame_duration);
         let mut rendered = if annotations.is_empty()
             && world_annotations.is_none_or(|packet| packet.primitive_count == 0)
@@ -1214,7 +1240,7 @@ impl PersistentFrameRenderer {
         frame_duration: Duration,
     ) -> Result<PersistentRefineResult, FrameError> {
         let (frame, mut timings) =
-            self.local_zarr_multi_channel_frame(sources, frame_size, controls, transfers)?;
+            self.local_zarr_multi_channel_frame(sources, frame_size, controls, transfers, false)?;
         let deadline = Deadline::for_frame_duration(Instant::now(), frame_duration);
         let resolve_started = Instant::now();
         let version = resolve_frame_gpu_with_runtime(&mut self.runtime, frame, Some(deadline))?;
@@ -1947,6 +1973,7 @@ fn render_volume_with_camera_attachments(
 /// zero). The default reproduces the server path exactly.
 #[derive(Clone)]
 pub struct CameraRenderOptions {
+    pub preview_only: bool,
     pub shading: Shading,
     pub transfer: TransFuncOperator,
     pub lod_coarseness: f32,
@@ -1959,6 +1986,7 @@ pub struct CameraRenderOptions {
 impl Default for CameraRenderOptions {
     fn default() -> Self {
         Self {
+            preview_only: false,
             shading: Shading::Phong,
             transfer: TransFuncOperator::red_ramp(0.0, 1.0),
             lod_coarseness: 1.0,
@@ -2054,6 +2082,11 @@ fn render_volume_with_camera_frame_using<E: ElementType>(
     );
     let mut config = RaycasterConfig::default();
     config.compositing_mode = CompositingMode::DVR;
+    config.quality = if options.preview_only {
+        RaycastQuality::PreviewOnly
+    } else {
+        RaycastQuality::Progressive
+    };
     config.shading = options.shading;
     config.lod_coarseness = options.lod_coarseness;
     config.render_mode = options.render_mode;
@@ -2085,6 +2118,7 @@ fn render_dynamic_volumes_with_camera_frame(
     frame_size: FrameSize,
     controls: CameraControls,
     transfers: Vec<ScalarTransfer>,
+    preview_only: bool,
 ) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
     let dtypes = volumes
         .iter()
@@ -2107,7 +2141,13 @@ fn render_dynamic_volumes_with_camera_frame(
                         .map_err(|error| FrameError::Palace(Box::new(error)))
                 })
                 .collect::<Result<Vec<LODVolumeOperator<StaticElementType<$element>>>, _>>()?;
-            render_volumes_with_camera_frame(typed, frame_size, controls, transfers)
+            render_volumes_with_camera_frame_using(
+                typed,
+                frame_size,
+                controls,
+                transfers,
+                preview_only,
+            )
         }};
     }
     if dtypes.iter().all(|dtype| *dtype == first_dtype) && first_dtype.size == 1 {
@@ -2116,7 +2156,7 @@ fn render_dynamic_volumes_with_camera_frame(
             ScalarType::U16 => render_same_type!(u16),
             ScalarType::U32 => render_same_type!(u32),
             ScalarType::F32 => render_same_type!(f32),
-            _ => render_volumes_with_camera_frame(
+            _ => render_volumes_with_camera_frame_using(
                 volumes
                     .into_iter()
                     .map(cast_dynamic_volume_to_f32)
@@ -2124,10 +2164,11 @@ fn render_dynamic_volumes_with_camera_frame(
                 frame_size,
                 controls,
                 transfers,
+                preview_only,
             ),
         };
     }
-    render_volumes_with_camera_frame(
+    render_volumes_with_camera_frame_using(
         volumes
             .into_iter()
             .map(cast_dynamic_volume_to_f32)
@@ -2135,6 +2176,7 @@ fn render_dynamic_volumes_with_camera_frame(
         frame_size,
         controls,
         transfers,
+        preview_only,
     )
 }
 
@@ -2144,8 +2186,24 @@ fn render_volumes_with_camera_frame<E: ElementType>(
     controls: CameraControls,
     transfers: Vec<ScalarTransfer>,
 ) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
+    render_volumes_with_camera_frame_using(volumes, frame_size, controls, transfers, false)
+}
+
+fn render_volumes_with_camera_frame_using<E: ElementType>(
+    volumes: Vec<LODVolumeOperator<E>>,
+    frame_size: FrameSize,
+    controls: CameraControls,
+    transfers: Vec<ScalarTransfer>,
+    preview_only: bool,
+) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
     if volumes.len() != transfers.len() || volumes.is_empty() {
         return Err(FrameError::InvalidTransfer);
+    }
+    let levels = volumes[0].levels.len();
+    if levels == 0 || volumes.iter().any(|volume| volume.levels.len() != levels) {
+        return Err(FrameError::InvalidSelection(
+            "native scene pyramids require equal nonzero level counts".into(),
+        ));
     }
     let camera = camera_for_volume(
         volumes[0].fine_metadata(),
@@ -2156,10 +2214,19 @@ fn render_volumes_with_camera_frame<E: ElementType>(
         dimensions: [frame_size.height, frame_size.width].into(),
         chunk_size: Vector::fill(512.into()),
     };
-    if transfers
-        .iter()
-        .skip(1)
-        .all(|transfer| transfer.placement == transfers[0].placement)
+    let same_geometry = volumes.iter().skip(1).all(|volume| {
+        volume.levels.len() == volumes[0].levels.len()
+            && volume
+                .levels
+                .iter()
+                .zip(&volumes[0].levels)
+                .all(|(a, b)| a.metadata == b.metadata && a.embedding_data == b.embedding_data)
+    });
+    if same_geometry
+        && transfers
+            .iter()
+            .skip(1)
+            .all(|transfer| transfer.placement == transfers[0].placement)
     {
         let entry_exit = entry_exit_points(
             volumes[0].fine_metadata(),
@@ -2168,6 +2235,11 @@ fn render_volumes_with_camera_frame<E: ElementType>(
             camera.projection_mat(image_metadata.dimensions) * &transfers[0].placement.matrix(),
         );
         let config = RaycasterConfig {
+            quality: if preview_only {
+                RaycastQuality::PreviewOnly
+            } else {
+                RaycastQuality::Progressive
+            },
             compositing_mode: CompositingMode::DVR,
             shading: Shading::None,
             lod_coarseness: 1.0,
@@ -2242,6 +2314,11 @@ fn render_volumes_with_camera_frame<E: ElementType>(
         camera.projection_mat(image_metadata.dimensions) * &ray_to_scene,
     );
     let config = RaycasterConfig {
+        quality: if preview_only {
+            RaycastQuality::PreviewOnly
+        } else {
+            RaycastQuality::Progressive
+        },
         compositing_mode: CompositingMode::DVR,
         shading: Shading::None,
         lod_coarseness: 1.0,
@@ -2730,6 +2807,206 @@ mod tests {
             (translated_x - identity_x).abs() > 1.0,
             "placement did not move the rendered volume: {identity_x} -> {translated_x}"
         );
+    }
+
+    #[test]
+    fn placed_multi_volume_accepts_different_geometry_even_with_identical_placements() {
+        let make_volume = |dimensions: [u32; 3], spacing: [f32; 3]| {
+            operators::procedural::ball(
+                VolumeMetaData {
+                    dimensions: dimensions.into(),
+                    chunk_size: if dimensions == [16; 3] {
+                        LocalVoxelPosition::fill(8.into())
+                    } else {
+                        [12_u32, 16, 16].into()
+                    },
+                },
+                palace_core::array::VolumeEmbeddingData {
+                    spacing: spacing.into(),
+                },
+            )
+        };
+        let size = FrameSize::new(96, 72).unwrap();
+        let mut renderer = RunTime::build()
+            .devices(vec![0])
+            .finish(64 << 20, 64 << 20)
+            .unwrap();
+        let render = |runtime: &mut RunTime, offset: f32| {
+            let sources = vec![
+                make_volume([16, 16, 16], [1.; 3]),
+                make_volume([12, 24, 28], [1.2, 0.8, 1.]),
+            ];
+            let transfers = [[255, 0, 0], [0, 255, 255]]
+                .into_iter()
+                .enumerate()
+                .map(|(index, color)| ScalarTransfer {
+                    window: [0., 1.],
+                    color_srgb: color,
+                    opacity: 0.15,
+                    inverted: false,
+                    opacity_reference_scale: 1.,
+                    render_mode: ScalarRenderMode::Volume,
+                    placement: if index == 0 {
+                        ScalarPlacement::IDENTITY
+                    } else {
+                        ScalarPlacement::new([
+                            [1., 0., 0., 0.],
+                            [0., 1., 0., 0.],
+                            [0., 0., 1., offset],
+                        ])
+                        .unwrap()
+                    },
+                })
+                .collect();
+            let frame = render_volumes_with_camera_frame(
+                sources,
+                size,
+                CameraControls::default(),
+                transfers,
+            )
+            .unwrap();
+            for _ in 0..32 {
+                let result = render_frame_pair_with_runtime_versioned(
+                    runtime,
+                    frame.clone(),
+                    frame.clone(),
+                    None,
+                    true,
+                )
+                .unwrap();
+                if result.is_final() {
+                    return result;
+                }
+            }
+            panic!("heterogeneous native frame failed to converge");
+        };
+        let unshifted = render(&mut renderer, 0.);
+        let shifted = render(&mut renderer, -6.);
+        for result in [&unshifted, &shifted] {
+            assert!(result.is_final());
+            let pixels = result.attachments.color().pixels();
+            assert!(
+                pixels.chunks_exact(4).filter(|p| p[0] > 5).count() > 20,
+                "red reference source missing"
+            );
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .filter(|p| p[1] > 5 && p[2] > 5)
+                    .count()
+                    > 20,
+                "cyan source missing"
+            );
+        }
+        assert_ne!(
+            unshifted.attachments.color().pixels(),
+            shifted.attachments.color().pixels()
+        );
+    }
+
+    #[test]
+    fn expired_deadline_still_produces_a_complete_stable_volume_preview() {
+        let make_frame = |preview_only| {
+            let sources = [[16_u32, 16, 16], [12, 24, 28]]
+                .into_iter()
+                .map(|dimensions| {
+                    operators::procedural::full(
+                        VolumeMetaData {
+                            dimensions: dimensions.into(),
+                            chunk_size: LocalVoxelPosition::fill(8.into()),
+                        },
+                        Default::default(),
+                    )
+                })
+                .collect();
+            // Sources have different extents and multiple source bricks.
+            let transfers = [[255, 0, 0], [0, 255, 255]]
+                .into_iter()
+                .map(|color| ScalarTransfer {
+                    window: [0., 1.],
+                    color_srgb: color,
+                    opacity: 0.25,
+                    inverted: false,
+                    opacity_reference_scale: 1.,
+                    render_mode: ScalarRenderMode::Volume,
+                    placement: ScalarPlacement::IDENTITY,
+                })
+                .collect();
+            // Normalize the first source's level count without changing its finest data.
+            let mut sources: Vec<LODVolumeOperator<StaticElementType<f32>>> = sources;
+            let levels = sources[0].levels.len();
+            sources[1].levels.truncate(levels);
+            render_volumes_with_camera_frame_using(
+                sources,
+                FrameSize::new(96, 72).unwrap(),
+                CameraControls::default(),
+                transfers,
+                preview_only,
+            )
+            .unwrap()
+        };
+        let mut reference_runtime = RunTime::build()
+            .devices(vec![0])
+            .finish(64 << 20, 64 << 20)
+            .unwrap();
+        let reference = make_frame(true);
+        let expected = render_frame_pair_with_runtime_versioned(
+            &mut reference_runtime,
+            reference.clone(),
+            reference,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            expected
+                .attachments
+                .color()
+                .pixels()
+                .chunks_exact(4)
+                .filter(|p| p[3] > 0)
+                .count()
+                > 500
+        );
+        let mut runtime = RunTime::build()
+            .devices(vec![0])
+            .finish(64 << 20, 64 << 20)
+            .unwrap();
+        let preview = make_frame(true);
+        for _ in 0..4 {
+            let actual = render_frame_pair_with_runtime_versioned(
+                &mut runtime,
+                preview.clone(),
+                preview.clone(),
+                Some(Deadline::for_frame_duration(Instant::now(), Duration::ZERO)),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                actual.attachments, expected.attachments,
+                "time budget may not publish an incomplete volume or degrade a repeated preview"
+            );
+            assert!(
+                !actual.is_final(),
+                "a complete coarse preview is not a final-quality image"
+            );
+        }
+        // Settled rendering remains capable of reaching the full-quality frame.
+        let full = make_frame(false);
+        for _ in 0..32 {
+            let result = render_frame_pair_with_runtime_versioned(
+                &mut runtime,
+                full.clone(),
+                full.clone(),
+                None,
+                true,
+            )
+            .unwrap();
+            if result.is_final() {
+                return;
+            }
+        }
+        panic!("settled refinement failed to converge");
     }
 
     #[test]

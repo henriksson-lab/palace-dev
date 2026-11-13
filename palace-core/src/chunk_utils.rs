@@ -181,6 +181,21 @@ impl RequestTableResult {
     }
 }
 
+/// Loading policy is separate from coarse-first request ordering. A complete preview
+/// is the minimum publishable volume; fine refinement may yield at its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkRequestBudget {
+    Interactive,
+    Refinement,
+    CompletePreview,
+}
+
+impl ChunkRequestBudget {
+    fn interactive(self) -> bool {
+        self != Self::Refinement
+    }
+}
+
 pub struct RequestTable<'a>(ChunkFeedbackTable<'a>);
 
 impl<'a> RequestTable<'a> {
@@ -200,6 +215,32 @@ impl<'a> RequestTable<'a> {
         force_reset: bool,
         interactive_level_period: Option<usize>,
     ) -> RequestTableResult {
+        self.download_and_insert_with_budget(
+            ctx,
+            device,
+            tensor_and_pt,
+            batch_size,
+            if interactive {
+                ChunkRequestBudget::Interactive
+            } else {
+                ChunkRequestBudget::Refinement
+            },
+            force_reset,
+            interactive_level_period,
+        )
+        .await
+    }
+
+    pub async fn download_and_insert_with_budget<'cref, 'inv, D: Dimension, E: ElementType>(
+        &mut self,
+        ctx: OpaqueTaskContext<'cref, 'inv>,
+        device: &'cref DeviceContext,
+        tensor_and_pt: Vec<(&'inv TensorOperator<D, E>, &PageTableHandle<'_>)>,
+        batch_size: &mut usize,
+        budget: ChunkRequestBudget,
+        force_reset: bool,
+        interactive_level_period: Option<usize>,
+    ) -> RequestTableResult {
         if !self.0.newly_initialized && !force_reset {
             let mut to_request_linear = self.0.download_inserted(ctx, device).await;
 
@@ -213,7 +254,7 @@ impl<'a> RequestTable<'a> {
                 &mut to_request_linear,
                 tensor_and_pt,
                 batch_size,
-                interactive,
+                budget,
                 interactive_level_period,
             )
             .await;
@@ -298,13 +339,17 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
     to_request_linear: &mut [TensorQueryValue],
     tensor_and_pt: Vec<(&'inv TensorOperator<D, E>, &PageTableHandle<'_>)>,
     batch_size: &mut usize,
-    interactive: bool,
+    budget: ChunkRequestBudget,
     interactive_level_period: Option<usize>,
 ) -> Result<(), Timeout> {
     // Full refinement keeps level/chunk locality. Interactive work instead admits the coarsest
     // requested level first: one coarse brick usually covers much more of the screen than one
     // level-zero brick, producing a useful bounded preview without increasing the I/O batch.
-    sort_requested_chunks(to_request_linear, interactive, interactive_level_period);
+    sort_requested_chunks(
+        to_request_linear,
+        budget.interactive(),
+        interactive_level_period,
+    );
 
     let max_batch_size = to_request_linear.len().max(*batch_size);
 
@@ -351,7 +396,12 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
                 .push((tqv.chunk_index(), chunk));
         }
 
-        if let Some(lateness) = ctx.past_deadline(interactive) {
+        let lateness = match budget {
+            ChunkRequestBudget::Interactive => ctx.past_deadline(true),
+            ChunkRequestBudget::Refinement => ctx.past_deadline(false),
+            ChunkRequestBudget::CompletePreview => None,
+        };
+        if let Some(lateness) = lateness {
             if lateness > 2.0 {
                 *batch_size = (*batch_size / 2).max(1);
             }

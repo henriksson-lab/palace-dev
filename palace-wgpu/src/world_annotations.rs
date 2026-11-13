@@ -5,21 +5,31 @@ use super::*;
 use palace_core::gpu::world_annotation::{
     WorldAnnotationCamera, WorldAnnotationPacket, WorldAnnotationStats,
 };
+use palace_core::gpu::world_mesh::IndexedWorldMeshPacket;
 use std::sync::MutexGuard;
 const TILE_EDGE: u32 = 16;
 const MAX_TILE_LINKS: u32 = 2_000_000;
 const MAX_TILE_PIXEL_WORK: u32 = 128_000_000;
 const SOURCE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MESH_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const SHADER: &str = include_str!("world_annotations.wgsl");
 struct Geometry {
     id: u64,
     words: Arc<[u32]>,
     buffer: Arc<wgpu::Buffer>,
 }
+struct MeshGeometry {
+    id: u64,
+    vertices: Arc<[u32]>,
+    faces: Arc<[u32]>,
+    buffer: Arc<wgpu::Buffer>,
+}
 #[derive(Default)]
 struct State {
     sources: VecDeque<Geometry>,
+    meshes: VecDeque<MeshGeometry>,
     bytes: usize,
+    mesh_bytes: usize,
     scratch: SceneBufferCache,
 }
 /// Persistent shared pipelines and revision-bound immutable geometry. The state guard
@@ -55,6 +65,7 @@ impl WorldAnnotationRenderer {
                 layout_entry(5, false),
                 uniform_layout_entry(6),
                 layout_entry(7, false),
+                layout_entry(8, true),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -129,7 +140,7 @@ impl WorldAnnotationRenderer {
         camera: WorldAnnotationCamera,
         skip_integrated_surfaces: bool,
     ) -> Result<WorldAnnotationPass<'a>, String> {
-        self.encode_with_limits(
+        self.encode_scene_with_mesh(
             device,
             queue,
             encoder,
@@ -139,10 +150,39 @@ impl WorldAnnotationRenderer {
             packet,
             camera,
             skip_integrated_surfaces,
+            None,
+        )
+    }
+
+    pub fn encode_scene_with_mesh<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        packet: &WorldAnnotationPacket,
+        camera: WorldAnnotationCamera,
+        skip_integrated_surfaces: bool,
+        mesh: Option<&IndexedWorldMeshPacket>,
+    ) -> Result<WorldAnnotationPass<'a>, String> {
+        self.encode_with_mesh_limits(
+            device,
+            queue,
+            encoder,
+            frame,
+            width,
+            height,
+            packet,
+            camera,
+            skip_integrated_surfaces,
+            mesh,
             MAX_TILE_LINKS,
             MAX_TILE_PIXEL_WORK,
         )
     }
+
     fn encode_with_limits<'a>(
         &'a self,
         device: &wgpu::Device,
@@ -157,6 +197,27 @@ impl WorldAnnotationRenderer {
         max_links: u32,
         max_work: u32,
     ) -> Result<WorldAnnotationPass<'a>, String> {
+        self.encode_with_mesh_limits(
+            device, queue, encoder, frame, width, height, packet, camera, skip, None, max_links,
+            max_work,
+        )
+    }
+
+    fn encode_with_mesh_limits<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        packet: &WorldAnnotationPacket,
+        camera: WorldAnnotationCamera,
+        skip: bool,
+        mesh: Option<&IndexedWorldMeshPacket>,
+        max_links: u32,
+        max_work: u32,
+    ) -> Result<WorldAnnotationPass<'a>, String> {
         camera.validate()?;
         let max_work = max_work.min(MAX_TILE_PIXEL_WORK);
         let pixels = u64::from(width) * u64::from(height);
@@ -167,7 +228,11 @@ impl WorldAnnotationRenderer {
         {
             return Err("world annotation frame does not contain paired GPU colour/depth".into());
         }
-        let count = packet.primitive_count();
+        let annotation_count = packet.primitive_count();
+        let mesh_count = mesh.map_or(0, IndexedWorldMeshPacket::face_count);
+        let count = annotation_count
+            .checked_add(mesh_count)
+            .ok_or("world geometry primitive count overflows")?;
         let tiles_x = width.div_ceil(TILE_EDGE);
         let tiles_y = height.div_ceil(TILE_EDGE);
         let links_capacity = count
@@ -227,6 +292,66 @@ impl WorldAnnotationRenderer {
             }
             (buffer, true)
         };
+        let dummy = || {
+            Arc::new(
+                WgpuOperatorRecorder::new(device, queue)
+                    .word_storage_buffer("empty indexed mesh", &[0], false)
+                    .expect("one-word storage buffer is valid"),
+            )
+        };
+        let (mesh_buffer, mesh_uploaded) = if let Some(mesh) = mesh {
+            // Geometry revision is a content-derived immutable identity, so equivalent session
+            // snapshots must share one GPU upload even when their Arc allocations differ. The
+            // lengths additionally guard against malformed reuse across incompatible layouts.
+            let hit = state.meshes.iter().position(|geometry| {
+                geometry.id == mesh.geometry_revision()
+                    && geometry.vertices.len() == mesh.vertices().len()
+                    && geometry.faces.len() == mesh.faces().len()
+            });
+            if let Some(index) = hit {
+                let entry = state.meshes.remove(index).unwrap();
+                let result = (entry.buffer.clone(), false);
+                state.meshes.push_back(entry);
+                result
+            } else {
+                let mut packed = Vec::with_capacity(
+                    mesh.vertices().len() + mesh.faces().len() + mesh.styles().len(),
+                );
+                packed.extend_from_slice(mesh.vertices());
+                packed.extend_from_slice(mesh.faces());
+                packed.extend_from_slice(mesh.styles());
+                let buffer = Arc::new(
+                    WgpuOperatorRecorder::new(device, queue).word_storage_buffer(
+                        "immutable indexed mesh geometry and mutable styles",
+                        &packed,
+                        false,
+                    )?,
+                );
+                let bytes = mesh.geometry_bytes();
+                if bytes <= MESH_CACHE_BYTES {
+                    while state.meshes.len() >= 16
+                        || state.mesh_bytes.saturating_add(bytes) > MESH_CACHE_BYTES
+                    {
+                        let Some(old) = state.meshes.pop_front() else {
+                            break;
+                        };
+                        state.mesh_bytes = state
+                            .mesh_bytes
+                            .saturating_sub((old.vertices.len() + old.faces.len()) * 4);
+                    }
+                    state.mesh_bytes += bytes;
+                    state.meshes.push_back(MeshGeometry {
+                        id: mesh.geometry_revision(),
+                        vertices: mesh.vertices().clone(),
+                        faces: mesh.faces().clone(),
+                        buffer: buffer.clone(),
+                    });
+                }
+                (buffer, true)
+            }
+        } else {
+            (dummy(), false)
+        };
         let storage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
@@ -272,11 +397,15 @@ impl WorldAnnotationRenderer {
             20,
             storage,
         );
+        if let Some(mesh) = mesh {
+            let style_offset = (mesh.vertices().len() + mesh.faces().len()) as u64 * 4;
+            queue.write_buffer(&mesh_buffer, style_offset, words_to_bytes(mesh.styles()));
+        }
         let uniform = state.scratch.buffer_for(
             device,
             "world-uniform",
             "world annotation camera",
-            160,
+            176,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
         let mut params = vec![
@@ -302,8 +431,16 @@ impl WorldAnnotationRenderer {
             params.extend(axis.map(f32::to_bits));
             params.push(0);
         }
-        params.extend([max_work, 0, 0, 0]);
-        debug_assert_eq!(params.len(), 40);
+        params.extend([max_work, annotation_count, mesh_count, 0]);
+        params.extend([
+            mesh.map_or(0, |packet| packet.vertices().len() as u32),
+            mesh.map_or(0, |packet| {
+                (packet.vertices().len() + packet.faces().len()) as u32
+            }),
+            0,
+            0,
+        ]);
+        debug_assert_eq!(params.len(), 44);
         queue.write_buffer(&uniform, 0, words_to_bytes(&params));
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world annotation tile resources"),
@@ -317,6 +454,7 @@ impl WorldAnnotationRenderer {
                 buffer_entry(5, frame),
                 buffer_entry(6, &uniform),
                 buffer_entry(7, &winners),
+                buffer_entry(8, &mesh_buffer),
             ],
         });
         for (index, dispatch) in [
@@ -357,7 +495,7 @@ impl WorldAnnotationRenderer {
         Ok(WorldAnnotationPass {
             _state: state,
             status_buffer: counters,
-            geometry_uploaded: uploaded,
+            geometry_uploaded: uploaded || mesh_uploaded,
             expected_primitives: count,
         })
     }
@@ -392,6 +530,78 @@ impl WorldAnnotationRenderer {
             MAX_TILE_LINKS,
             MAX_TILE_PIXEL_WORK,
         )
+    }
+    pub fn composite_reference_with_mesh(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &PortableFrameAttachments,
+        packet: &WorldAnnotationPacket,
+        mesh: &IndexedWorldMeshPacket,
+        camera: WorldAnnotationCamera,
+    ) -> Result<(PortableFrameAttachments, WorldAnnotationStats), String> {
+        self.composite_reference_with_mesh_surface_mode(
+            device, queue, frame, packet, mesh, camera, false,
+        )
+    }
+    fn composite_reference_with_mesh_surface_mode(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &PortableFrameAttachments,
+        packet: &WorldAnnotationPacket,
+        mesh: &IndexedWorldMeshPacket,
+        camera: WorldAnnotationCamera,
+        skip_integrated_surfaces: bool,
+    ) -> Result<(PortableFrameAttachments, WorldAnnotationStats), String> {
+        let recorder = WgpuOperatorRecorder::new(device, queue);
+        let mut words: Vec<_> = frame
+            .rgba
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        words.extend(
+            frame
+                .first_opacity_distance
+                .iter()
+                .map(|value| value.to_bits()),
+        );
+        let output = recorder.word_storage_buffer("indexed mesh reference frame", &words, true)?;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("indexed mesh reference readback"),
+            size: ((words.len() + 5) * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let pass = self.encode_with_mesh_limits(
+            device,
+            queue,
+            &mut encoder,
+            &output,
+            frame.width,
+            frame.height,
+            packet,
+            camera,
+            skip_integrated_surfaces,
+            Some(mesh),
+            MAX_TILE_LINKS,
+            MAX_TILE_PIXEL_WORK,
+        )?;
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, (words.len() * 4) as u64);
+        encoder.copy_buffer_to_buffer(
+            &pass.status_buffer,
+            0,
+            &readback,
+            (words.len() * 4) as u64,
+            20,
+        );
+        queue.submit([encoder.finish()]);
+        let values = recorder.read_words(&readback, words.len() + 5)?;
+        let stats = pass.check(&values[words.len()..])?;
+        let rendered =
+            scene_frame_from_output(frame.width, frame.height, &values[..words.len()])?.0;
+        Ok((rendered, stats))
     }
     fn composite_reference_with_limits(
         &self,
@@ -455,6 +665,9 @@ impl WorldAnnotationRenderer {
 mod tests {
     use super::*;
     use palace_core::gpu::world_annotation::{SCREEN_RADIUS, SHOW_THROUGH_VOLUME};
+    use palace_core::gpu::world_mesh::{
+        IndexedWorldMeshPacket, MESH_STYLE_SMOOTH, MESH_STYLE_TWO_SIDED,
+    };
     fn device() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
@@ -483,6 +696,70 @@ mod tests {
     }
     fn frame(depth: f32) -> PortableFrameAttachments {
         PortableFrameAttachments::new(64, 64, vec![0; 64 * 64 * 4], vec![depth; 64 * 64]).unwrap()
+    }
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn indexed_mesh_over_ten_thousand_faces_is_retained_shaded_and_depth_tested() {
+        let (d, q) = device();
+        let renderer = WorldAnnotationRenderer::new(&d);
+        let side = 72_u32;
+        let mut vertices = Vec::new();
+        for y in 0..=side {
+            for x in 0..=side {
+                let px = x as f32 / side as f32 * 16. - 8.;
+                let py = y as f32 / side as f32 * 16. - 8.;
+                vertices.extend([px, py, 10., 0., 0., -1.].map(f32::to_bits));
+            }
+        }
+        let mut faces = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                let a = y * (side + 1) + x;
+                let b = a + 1;
+                let c = a + side + 1;
+                let d = c + 1;
+                faces.extend([a, b, c, 0, b, d, c, 0]);
+            }
+        }
+        assert!(faces.len() / 4 > 10_000);
+        let style: Arc<[u32]> = [
+            0x8000_0001,
+            0x00ff_8000,
+            MESH_STYLE_SMOOTH | MESH_STYLE_TWO_SIDED,
+            0,
+        ]
+        .into();
+        let mesh = IndexedWorldMeshPacket::new(99, vertices.into(), faces.into(), style).unwrap();
+        let empty = WorldAnnotationPacket::new(1, Arc::from([])).unwrap();
+        let (visible, first) = renderer
+            .composite_reference_with_mesh_surface_mode(
+                &d,
+                &q,
+                &frame(20.),
+                &empty,
+                &mesh,
+                camera(),
+                true,
+            )
+            .unwrap();
+        assert!(first.geometry_uploaded);
+        assert_eq!(first.processed, mesh.face_count());
+        assert!(visible.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        let (_, retained) = renderer
+            .composite_reference_with_mesh(&d, &q, &frame(20.), &empty, &mesh, camera())
+            .unwrap();
+        assert!(!retained.geometry_uploaded);
+        let restyled = mesh
+            .with_styles([0x8000_0001, 0x0000_ff00, MESH_STYLE_TWO_SIDED, 0].into())
+            .unwrap();
+        let (_, restyled_stats) = renderer
+            .composite_reference_with_mesh(&d, &q, &frame(20.), &empty, &restyled, camera())
+            .unwrap();
+        assert!(!restyled_stats.geometry_uploaded);
+        let (occluded, _) = renderer
+            .composite_reference_with_mesh(&d, &q, &frame(5.), &empty, &mesh, camera())
+            .unwrap();
+        assert!(occluded.rgba.iter().all(|byte| *byte == 0));
     }
     #[test]
     #[ignore = "requires a local WGPU adapter"]

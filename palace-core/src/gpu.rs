@@ -653,10 +653,213 @@ pub struct PortableDvrSceneFrameInput {
     pub width: u32,
     pub height: u32,
     layers: Vec<PortableDvrSceneLayer>,
-    rays: Vec<PortableRayInterval>,
+    rays: PortableDvrRayTable,
     step_size: f32,
     opacity_reference: f32,
     surface_events: Vec<Option<PortableSurfaceEvent>>,
+}
+
+/// A fitted perspective camera whose pixel rays can be reconstructed by the shared
+/// scene shader. Directions are in Palace ZYX order; the world origin and clipping
+/// box are XYZ. Only this conversion boundary swaps axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortableDvrCamera {
+    width: u32,
+    height: u32,
+    origin_xyz: [f32; 3],
+    forward_zyx: [f32; 3],
+    right_zyx: [f32; 3],
+    up_zyx: [f32; 3],
+    focal_scale: f32,
+    minimum: [f32; 3],
+    maximum: [f32; 3],
+    maximum_span: f32,
+}
+
+impl PortableDvrCamera {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        width: u32,
+        height: u32,
+        origin_xyz: [f32; 3],
+        forward_zyx: [f32; 3],
+        right_zyx: [f32; 3],
+        up_zyx: [f32; 3],
+        focal_scale: f32,
+        minimum: [f32; 3],
+        maximum: [f32; 3],
+    ) -> Option<Self> {
+        let basis = [forward_zyx, right_zyx, up_zyx];
+        let dot = |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let maximum_span = maximum
+            .into_iter()
+            .zip(minimum)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt()
+            * 1.01;
+        let valid = width > 0 && height > 0 && u64::from(width)*u64::from(height) <= PortableDvrFrameInput::MAX_PIXELS as u64
+            && origin_xyz.iter().chain(&minimum).chain(&maximum).chain(basis.iter().flatten()).all(|v| v.is_finite())
+            && minimum.into_iter().zip(maximum).all(|(a,b)| a < b)
+            && maximum_span.is_finite() && maximum_span > 0.
+            // Keep clipping arithmetic away from overflow and catastrophic offsets.
+            // Extreme translated scenes retain the explicit-ray admission path.
+            && origin_xyz.iter().chain(&minimum).chain(&maximum).all(|v| v.abs() <= 8. * maximum_span)
+            && focal_scale.is_finite() && focal_scale > 0.
+            && focal_scale * (1. + width as f32 / height as f32) < f32::MAX.sqrt() * 0.25
+            && basis.iter().all(|v| (dot(*v,*v)-1.).abs() < 1e-4)
+            && dot(forward_zyx,right_zyx).abs() < 1e-4 && dot(forward_zyx,up_zyx).abs() < 1e-4
+            && dot(right_zyx,up_zyx).abs() < 1e-4;
+        valid.then_some(Self {
+            width,
+            height,
+            origin_xyz,
+            forward_zyx,
+            right_zyx,
+            up_zyx,
+            focal_scale,
+            minimum,
+            maximum,
+            maximum_span,
+        })
+    }
+
+    pub fn maximum_span(self) -> f32 {
+        self.maximum_span
+    }
+
+    pub fn ray(self, x: u32, y: u32) -> Option<PortableRayInterval> {
+        use crate::{data::Vector, dim::D3};
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let horizontal = (2.0 * (x as f32 + 0.5) / self.width as f32) - 1.0;
+        let vertical = 1.0 - (2.0 * (y as f32 + 0.5) / self.height as f32);
+        let forward: Vector<D3, f32> = self.forward_zyx.into();
+        let right: Vector<D3, f32> = self.right_zyx.into();
+        let up: Vector<D3, f32> = self.up_zyx.into();
+        let direction = (forward
+            + right
+                .scale(horizontal * (self.width as f32 / self.height as f32) * self.focal_scale)
+            + up.scale(vertical * self.focal_scale))
+        .normalized();
+        let ray = PortableRayInterval::new(
+            self.origin_xyz,
+            [direction[2], direction[1], direction[0]],
+            0.,
+            f32::MAX,
+        )?;
+        Some(
+            ray.clipped_to_aabb(self.minimum, self.maximum)
+                .unwrap_or(PortableRayInterval {
+                    near: 0.,
+                    far: 0.,
+                    ..ray
+                }),
+        )
+    }
+
+    fn words(self) -> Vec<u32> {
+        let mut words = vec![0; 32];
+        for (offset, vector) in [
+            (0, self.origin_xyz),
+            (4, self.forward_zyx),
+            (8, self.right_zyx),
+            (12, self.up_zyx),
+            (20, self.minimum),
+            (24, self.maximum),
+        ] {
+            for axis in 0..3 {
+                words[offset + axis] = vector[axis].to_bits();
+            }
+        }
+        words[16] = self.focal_scale.to_bits();
+        words[17] = self.width;
+        words[18] = self.height;
+        words
+    }
+}
+
+/// Immutable rays shared by residency and presentation. Camera rays remain compact
+/// unless a CPU oracle or picking consumer explicitly requests the dense table.
+#[derive(Clone, Debug)]
+pub struct PortableDvrRayTable {
+    storage: std::sync::Arc<PortableDvrRayStorage>,
+    maximum_span: f32,
+}
+
+#[derive(Debug)]
+enum PortableDvrRayStorage {
+    Explicit(Vec<PortableRayInterval>),
+    Camera(
+        PortableDvrCamera,
+        std::sync::OnceLock<Vec<PortableRayInterval>>,
+    ),
+}
+
+impl PortableDvrRayTable {
+    pub fn from_camera(camera: PortableDvrCamera) -> Self {
+        Self {
+            maximum_span: camera.maximum_span,
+            storage: std::sync::Arc::new(PortableDvrRayStorage::Camera(
+                camera,
+                std::sync::OnceLock::new(),
+            )),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match &*self.storage {
+            PortableDvrRayStorage::Explicit(rays) => rays.len(),
+            PortableDvrRayStorage::Camera(camera, _) => {
+                camera.width as usize * camera.height as usize
+            }
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn camera(&self) -> Option<PortableDvrCamera> {
+        match &*self.storage {
+            PortableDvrRayStorage::Camera(camera, _) => Some(*camera),
+            _ => None,
+        }
+    }
+}
+
+impl From<Vec<PortableRayInterval>> for PortableDvrRayTable {
+    fn from(rays: Vec<PortableRayInterval>) -> Self {
+        let maximum_span = rays
+            .iter()
+            .map(|ray| ray.far() - ray.near())
+            .fold(0.0, f32::max);
+        Self {
+            storage: std::sync::Arc::new(PortableDvrRayStorage::Explicit(rays)),
+            maximum_span,
+        }
+    }
+}
+
+impl std::ops::Deref for PortableDvrRayTable {
+    type Target = [PortableRayInterval];
+    fn deref(&self) -> &Self::Target {
+        match &*self.storage {
+            PortableDvrRayStorage::Explicit(rays) => rays,
+            PortableDvrRayStorage::Camera(camera, rays) => rays.get_or_init(|| {
+                (0..camera.height)
+                    .flat_map(|y| {
+                        (0..camera.width)
+                            .map(move |x| camera.ray(x, y).expect("admitted camera ray"))
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
+
+impl PartialEq for PortableDvrRayTable {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
 }
 
 /// One screen-projected surface crossing inserted into a volume ray.  Keeping this as a ray
@@ -683,6 +886,8 @@ pub struct PortableDvrSceneGpuInput {
     pub channels: Vec<[u32; PortableDvrSceneGpuInput::CHANNEL_WORDS]>,
     pub transfer_lut: Vec<u32>,
     pub rays: Vec<u32>,
+    /// Bit 0: fitted camera instead of explicit rays. Bit 1: no surface events.
+    pub ray_encoding: u32,
     pub step_size: f32,
     /// Physical distance over which a transfer alpha is defined; the shader's opacity exponent is
     /// `step_size / opacity_reference`.
@@ -711,6 +916,24 @@ impl PortableDvrSceneFrameInput {
         step_size: f32,
         opacity_reference: f32,
     ) -> Option<Self> {
+        Self::with_ray_table(
+            width,
+            height,
+            layers,
+            rays.into(),
+            step_size,
+            opacity_reference,
+        )
+    }
+
+    pub fn with_ray_table(
+        width: u32,
+        height: u32,
+        layers: Vec<PortableDvrSceneLayer>,
+        rays: PortableDvrRayTable,
+        step_size: f32,
+        opacity_reference: f32,
+    ) -> Option<Self> {
         let pixels = usize::try_from(width).ok()?.checked_mul(height as usize)?;
         let pages = layers
             .iter()
@@ -730,27 +953,28 @@ impl PortableDvrSceneFrameInput {
             && layers.len() <= Self::MAX_LAYERS
             && owners.len() <= PortableDvrPageFrameInput::MAX_PAGES
             && rays.len() == pixels
+            && rays
+                .camera()
+                .is_none_or(|camera| camera.width == width && camera.height == height)
             && step_size.is_finite()
             && step_size > 0.0
             && opacity_reference.is_finite()
             && opacity_reference > 0.0
-            && rays.iter().all(|ray| {
-                let steps = ((ray.far() - ray.near()) / step_size).ceil();
-                steps.is_finite()
-                    && steps <= PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32
-            }))
-        .then_some(Self {
-            width,
-            height,
-            layers,
-            rays,
-            step_size,
-            opacity_reference,
-            // Empty is the compact representation of "no projected surfaces". Materializing
-            // one `None` per pixel made an ordinary camera frame allocate and clone a second
-            // full-size ray sidecar despite containing no surface events.
-            surface_events: Vec::new(),
-        })
+            && (rays.maximum_span / step_size).ceil().is_finite()
+            && (rays.maximum_span / step_size).ceil()
+                <= PortableTransferFunction::MAX_DVR_SAMPLES_PER_RAY as f32)
+            .then_some(Self {
+                width,
+                height,
+                layers,
+                rays,
+                step_size,
+                opacity_reference,
+                // Empty is the compact representation of "no projected surfaces". Materializing
+                // one `None` per pixel made an ordinary camera frame allocate and clone a second
+                // full-size ray sidecar despite containing no surface events.
+                surface_events: Vec::new(),
+            })
     }
 
     pub fn with_surface_events(
@@ -1060,10 +1284,23 @@ impl PortableDvrSceneFrameInput {
             }
             layers.push([offset, u32::try_from(layer.channels().len()).ok()?]);
         }
-        let mut rays: Vec<u32> = self.rays.iter().flat_map(|ray| ray.words()).collect();
-        if self.surface_events.is_empty() {
-            rays.extend((0..self.rays.len()).flat_map(|_| [f32::INFINITY.to_bits(), 0xff00_0000]));
+        // Self-contained/browser packets retain explicit rays. Persistent native
+        // recorders can bind the compact camera without materializing CPU rays.
+        let camera = if include_page_words {
+            None
         } else {
+            self.rays.camera()
+        };
+        let omit_empty_events = !include_page_words && self.surface_events.is_empty();
+        let ray_encoding = u32::from(camera.is_some()) | if omit_empty_events { 2 } else { 0 };
+        let mut rays: Vec<u32> = if let Some(camera) = camera {
+            camera.words()
+        } else {
+            self.rays.iter().flat_map(|ray| ray.words()).collect()
+        };
+        if self.surface_events.is_empty() && !omit_empty_events {
+            rays.extend((0..self.rays.len()).flat_map(|_| [f32::INFINITY.to_bits(), 0xff00_0000]));
+        } else if !self.surface_events.is_empty() {
             rays.extend(self.surface_events.iter().flat_map(|event| match event {
                 Some(event) => [
                     event.distance.to_bits(),
@@ -1084,6 +1321,7 @@ impl PortableDvrSceneFrameInput {
             channels,
             transfer_lut,
             rays,
+            ray_encoding,
             step_size: self.step_size,
             opacity_reference: self.opacity_reference,
         })
@@ -4453,6 +4691,69 @@ const fn feedback_hash(mut value: u32) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compact_camera_rejects_nonrepresentable_inputs() {
+        let make = |width, origin, forward, right, focal| {
+            PortableDvrCamera::new(
+                width,
+                49,
+                origin,
+                forward,
+                right,
+                [0., 1., 0.],
+                focal,
+                [-1., -1., 0.],
+                [1., 1., 3.],
+            )
+        };
+        let origin = [0., 0., -6.];
+        let forward = [1., 0., 0.];
+        let right = [0., 0., 1.];
+        assert!(make(65, origin, forward, right, 0.4).is_some());
+        assert!(make(0, origin, forward, right, 0.4).is_none());
+        assert!(make(u32::MAX, origin, forward, right, 0.4).is_none());
+        assert!(make(65, [f32::NAN, 0., 0.], forward, right, 0.4).is_none());
+        assert!(make(65, [1e20, 0., 0.], forward, right, 0.4).is_none());
+        assert!(make(65, origin, [2., 0., 0.], right, 0.4).is_none());
+        assert!(make(65, origin, forward, forward, 0.4).is_none());
+        assert!(make(65, origin, forward, right, f32::MAX).is_none());
+    }
+
+    #[test]
+    fn shared_scene_rays_retain_storage_and_step_admission() {
+        let ray = PortableRayInterval::new([0., 0., 0.], [0., 0., 1.], 0., 10.).unwrap();
+        let rays = PortableDvrRayTable::from(vec![ray]);
+        let make = |step| {
+            let volume = PortableDvrVolumeLevel::new(
+                [1, 1, 1],
+                [0.; 3],
+                [1.; 3],
+                vec![PortableTensorPage::new(1, vec![0]).unwrap()],
+            )
+            .unwrap();
+            let transfer =
+                PortableTransferFunction::new(0., 1., vec![[0, 0, 0, 0], [255; 4]]).unwrap();
+            PortableDvrSceneFrameInput::with_ray_table(
+                1,
+                1,
+                vec![
+                    PortableDvrSceneLayer::new(vec![PortableDvrSceneChannel::new(
+                        volume, transfer,
+                    )])
+                    .unwrap(),
+                ],
+                rays.clone(),
+                step,
+                1.,
+            )
+        };
+        let frame = make(1.).unwrap();
+        assert_eq!(frame.rays().as_ptr(), rays.as_ptr());
+        assert_eq!(frame.clone().rays().as_ptr(), rays.as_ptr());
+        assert!(make(0.0001).is_none());
+        assert!(make(f32::NAN).is_none());
+    }
+
     fn affine_identity() -> [[f32; 4]; 4] {
         [
             [1.0, 0.0, 0.0, 0.0],
@@ -6100,12 +6401,17 @@ fn scene_dvr_dispatch_impl(
     let residency_base = lut_base
         + u32::try_from(scene.transfer_lut.len())
             .map_err(|_| "portable scene transfer LUT is too large")?;
-    let scene_data = [layer_word_count, lut_base, residency_base, 0]
-        .into_iter()
-        .chain(metadata)
-        .chain(scene.transfer_lut.iter().copied())
-        .chain(residency_words)
-        .collect::<Vec<_>>();
+    let scene_data = [
+        layer_word_count,
+        lut_base,
+        residency_base,
+        scene.ray_encoding,
+    ]
+    .into_iter()
+    .chain(metadata)
+    .chain(scene.transfer_lut.iter().copied())
+    .chain(residency_words)
+    .collect::<Vec<_>>();
     let request_capacity = request_capacity.max(1);
     let request_probes = request_probes.max(1);
     // Keep this 16-byte aligned for uniform-buffer portability.
@@ -6293,16 +6599,47 @@ fn channel_value(base:u32, coordinate:vec3u, dims:vec3u)->ResidentScalar {
 fn decoded_value(base:u32, word:u32)->f32 {
   return select(f32(word),bitcast<f32>(word),scene_word(base+23u)==1u);
 }
+fn ray_vec(offset:u32)->vec3f {
+  return vec3f(bitcast<f32>(rays[offset]),bitcast<f32>(rays[offset+1u]),bitcast<f32>(rays[offset+2u]));
+}
+struct SceneRay { origin:vec3f, direction:vec3f, near:f32, far:f32, };
+fn scene_ray(pixel:u32)->SceneRay {
+  if ((metadata[3u]&1u)==0u) {
+    let base=pixel*8u;
+    return SceneRay(ray_vec(base),ray_vec(base+3u),bitcast<f32>(rays[base+6u]),bitcast<f32>(rays[base+7u]));
+  }
+  let width=f32(rays[17u]); let height=f32(rays[18u]);
+  let horizontal=2.0*(f32(pixel%p.width)+0.5)/width-1.0;
+  let vertical=1.0-2.0*(f32(pixel/p.width)+0.5)/height;
+  let focal=bitcast<f32>(rays[16u]);
+  let zyx=normalize(ray_vec(4u)+ray_vec(8u)*(horizontal*(width/height)*focal)+ray_vec(12u)*(vertical*focal));
+  let direction=zyx.zyx; let origin=ray_vec(0u);
+  let minimum=ray_vec(20u); let maximum=ray_vec(24u);
+  var near=0.0; var far=bitcast<f32>(0x7f7fffffu);
+  for(var axis=0u;axis<3u;axis=axis+1u) {
+    if(direction[axis]==0.0) {
+      if(origin[axis]<minimum[axis] || origin[axis]>maximum[axis]) { return SceneRay(origin,direction,0.0,0.0); }
+    } else {
+      let first=(minimum[axis]-origin[axis])/direction[axis];
+      let second=(maximum[axis]-origin[axis])/direction[axis];
+      near=max(near,min(first,second)); far=min(far,max(first,second));
+    }
+  }
+  if(far<near) { near=0.0;far=0.0; }
+  return SceneRay(origin,direction,near,far);
+}
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id:vec3u) {
-  let pixel=id.x; let pixels=p.width*p.height; if(pixel>=pixels){return;}
+fn main(@builtin(global_invocation_id) id:vec3u, @builtin(num_workgroups) groups:vec3u) {
+  let pixel=id.x+id.y*groups.x*64u; let pixels=p.width*p.height; if(pixel>=pixels){return;}
   let traced=pixel==0u;
-  let ray_base=pixel*8u;
-  let origin=vec3f(bitcast<f32>(rays[ray_base]),bitcast<f32>(rays[ray_base+1u]),bitcast<f32>(rays[ray_base+2u]));
-  let direction=vec3f(bitcast<f32>(rays[ray_base+3u]),bitcast<f32>(rays[ray_base+4u]),bitcast<f32>(rays[ray_base+5u]));
-  let near=bitcast<f32>(rays[ray_base+6u]); let far=bitcast<f32>(rays[ray_base+7u]); let step_size=bitcast<f32>(p.step_bits);
-  let surface_base=pixels*8u+pixel*2u;
-  let surface_distance=bitcast<f32>(rays[surface_base]); let surface_colour=rays[surface_base+1u];
+  let ray=scene_ray(pixel);
+  let origin=ray.origin; let direction=ray.direction;
+  let near=ray.near; let far=ray.far; let step_size=bitcast<f32>(p.step_bits);
+  var surface_distance=bitcast<f32>(0x7f800000u); var surface_colour=0xff000000u;
+  if((metadata[3u]&2u)==0u) {
+    let base=select(pixels*8u,32u,(metadata[3u]&1u)!=0u)+pixel*2u;
+    surface_distance=bitcast<f32>(rays[base]); surface_colour=rays[base+1u];
+  }
   let surface_alpha=1.0-byte(surface_colour,24u); var surface_done=false;
   var colour=vec4f(0.0); var first=0.0; var has_first=false;
   var previous_values:array<f32,16>; var previous_valid:array<u32,16>;
@@ -6310,9 +6647,9 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
   var executed=0u; var hits=0u;
   let trace_base=pixels*2u;
   if(traced) {
-    output[trace_base]=steps; output[trace_base+1u]=rays[ray_base];
-    output[trace_base+2u]=rays[ray_base+5u]; output[trace_base+3u]=rays[ray_base+6u];
-    output[trace_base+4u]=rays[ray_base+7u]; output[trace_base+5u]=p.step_bits;
+    output[trace_base]=steps; output[trace_base+1u]=bitcast<u32>(origin.x);
+    output[trace_base+2u]=bitcast<u32>(direction.z); output[trace_base+3u]=bitcast<u32>(near);
+    output[trace_base+4u]=bitcast<u32>(far); output[trace_base+5u]=p.step_bits;
     output[trace_base+6u]=p.layer_count; output[trace_base+7u]=metadata[0u];
     output[trace_base+8u]=metadata[1u];
   }
@@ -6451,6 +6788,8 @@ fn main(@builtin(global_invocation_id) id:vec3u) {
 
 #[path = "gpu_world_annotation.rs"]
 pub mod world_annotation;
+#[path = "gpu_world_mesh.rs"]
+pub mod world_mesh;
 
 #[path = "gpu_scene_overlay.rs"]
 pub mod scene_overlay;

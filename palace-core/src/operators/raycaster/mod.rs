@@ -6,7 +6,9 @@ use crevice::glsl::GlslStruct;
 
 use crate::{
     array::{ImageMetaData, VolumeEmbeddingData, VolumeMetaData},
-    chunk_utils::{FeedbackTableElement, RequestTable, RequestTableResult, UseTable},
+    chunk_utils::{
+        ChunkRequestBudget, FeedbackTableElement, RequestTable, RequestTableResult, UseTable,
+    },
     data::{GlobalCoordinate, Matrix, Vector},
     dim::*,
     dtypes::{DType, ElementType, StaticElementType},
@@ -610,6 +612,12 @@ impl Shading {
     }
 }
 
+#[derive(state_link::State, Clone, Copy, Debug, PartialEq, Eq, Identify)]
+pub enum RaycastQuality {
+    Progressive,
+    PreviewOnly,
+}
+
 #[cfg_attr(feature = "python", gen_stub_pyclass)]
 #[cfg_attr(feature = "python", pyclass)]
 #[derive(state_link::State, Clone, Copy, Debug, Identify)]
@@ -638,6 +646,9 @@ pub struct RaycasterConfig {
     #[pyo3(get, set)]
     pub shading: Shading,
     pub render_mode: RenderMode,
+    /// Return a complete coarse preview and retain it across repeated interactive requests.
+    /// Full-quality callers keep this false and refine the same volume normally.
+    pub quality: RaycastQuality,
     pub isosurface_value: f32,
     pub isosurface_opacity: f32,
     #[cfg(not(feature = "python"))]
@@ -673,6 +684,7 @@ impl Default for RaycasterConfig {
             compositing_mode: CompositingMode::MOP,
             shading: Shading::None,
             render_mode: RenderMode::Volume,
+            quality: RaycastQuality::Progressive,
             isosurface_value: 0.0,
             isosurface_opacity: 1.0,
         }
@@ -816,6 +828,9 @@ pub fn raycast_multi<E: ElementType>(
 /// `source_from_ray` maps the entry/exit box's physical coordinates into each source's physical
 /// coordinates. Unlike blending completed images, sampling every source at the same ray distance
 /// preserves front-to-back opacity when placed volumes overlap or are disjoint.
+/// Sources may have different dimensions, chunk shapes and spacings. Their pyramids
+/// must have the same nonzero level count; the shared LOD choice conservatively
+/// retains the finest level required by any channel's physical sampling footprint.
 pub fn raycast_multi_placed<E: ElementType>(
     inputs: Vec<LODVolumeOperator<E>>,
     entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
@@ -848,15 +863,32 @@ pub fn raycast_multi_placed<E: ElementType>(
         );
     }
     let first = &inputs[0];
-    if inputs.iter().skip(1).any(|candidate| {
-        first.levels.len() != candidate.levels.len()
-            || first
+    if first.levels.is_empty()
+        || inputs
+            .iter()
+            .any(|candidate| candidate.levels.len() != first.levels.len())
+    {
+        return Err(
+            "multi-channel Palace raycasting requires nonempty pyramids with equal level counts"
+                .into(),
+        );
+    }
+    // The shader addresses level records with a common channel stride, but each record
+    // owns its dimensions, chunk shape, spacing and physical source transform. Only the
+    // legacy first-source entry/exit box requires co-registration. A placed scene has
+    // an explicit union box and can safely contain different source geometries.
+    if legacy_box
+        && inputs.iter().skip(1).any(|candidate| {
+            first
                 .levels
                 .iter()
                 .zip(&candidate.levels)
                 .any(|(a, b)| a.metadata != b.metadata || a.embedding_data != b.embedding_data)
-    }) {
-        return Err("multi-channel Palace raycasting requires co-registered pyramids".into());
+        })
+    {
+        return Err(
+            "unplaced multi-channel Palace raycasting requires co-registered pyramids".into(),
+        );
     }
     raycast_impl(
         inputs,
@@ -996,20 +1028,7 @@ fn raycast_impl<E: ElementType>(
                     panic!("Invalid size");
                 };
 
-                let lod_coarseness = match progress_state.unpack() {
-                    RaycastingState::Empty | RaycastingState::RenderingPreview => {
-                        config.lod_coarseness * config.preview_lod_coarseness_modifier
-                    }
-                    _ => config.lod_coarseness,
-                };
-
-                let mut reset_state = matches!(
-                    progress_state.unpack(),
-                    RaycastingState::Empty | RaycastingState::PreviewDone
-                );
                 let m_out = entry_exit_points.metadata;
-
-                let in_preview = progress_state.unpack() < RaycastingState::RenderingFull;
 
                 let state_ray = ctx
                     .submit(ctx.access_state_cache_gpu(
@@ -1095,6 +1114,21 @@ fn raycast_impl<E: ElementType>(
                         *progress_state = RaycastingState::Empty.into();
                     });
                 });
+                // GPU state allocation can reset progress after eviction. Derive the
+                // phase only after every state buffer has been restored or initialized.
+                let lod_coarseness = match progress_state.unpack() {
+                    RaycastingState::Empty | RaycastingState::RenderingPreview => {
+                        config.lod_coarseness * config.preview_lod_coarseness_modifier
+                    }
+                    _ => config.lod_coarseness,
+                };
+
+                let mut reset_state = matches!(progress_state.unpack(), RaycastingState::Empty)
+                    || (config.quality != RaycastQuality::PreviewOnly
+                        && progress_state.unpack() == RaycastingState::PreviewDone);
+
+                let in_preview = progress_state.unpack() < RaycastingState::PreviewDone;
+
                 let out_info = m_out.chunk_info(pos);
 
                 let request_table_size = 2048;
@@ -1128,7 +1162,11 @@ fn raycast_impl<E: ElementType>(
                         request_table_size,
                         use_table_size,
                         DataParam(placed_scene),
-                        config,
+                        // Preview-only changes CPU scheduling, not the GPU kernel.
+                        DataParam(RaycasterConfig {
+                            quality: RaycastQuality::Progressive,
+                            ..**config
+                        }),
                         dtype,
                         const_table_dtype,
                     ),
@@ -1200,7 +1238,13 @@ fn raycast_impl<E: ElementType>(
                 let wait_for_others = !global_progress_state.preview_all_done(ctx.current_frame)
                     && progress_state.unpack() >= RaycastingState::PreviewDone;
 
-                let should_progress = ctx.past_deadline(in_preview).is_none() && !wait_for_others;
+                // A deadline may stop fine refinement, never the minimum complete preview.
+                // Publishing a partial coarse march makes unloaded tissue look absent while
+                // independently complete annotations remain visible.
+                let should_progress = (in_preview || ctx.past_deadline(false).is_none())
+                    && !wait_for_others
+                    && !(config.quality == RaycastQuality::PreviewOnly
+                        && progress_state.unpack() >= RaycastingState::PreviewDone);
 
                 if reuse_res.new || should_progress {
                     let request_batch_size = ctx
@@ -1413,12 +1457,16 @@ fn raycast_impl<E: ElementType>(
                         let tensors_and_pts = iter.collect::<Vec<_>>();
 
                         let (request_result, ()) = futures::join!(
-                            request_table.download_and_insert(
+                            request_table.download_and_insert_with_budget(
                                 *ctx,
                                 device,
                                 tensors_and_pts,
                                 request_batch_size,
-                                in_preview,
+                                if in_preview {
+                                    ChunkRequestBudget::CompletePreview
+                                } else {
+                                    ChunkRequestBudget::Refinement
+                                },
                                 reset_state,
                                 Some(input.levels.len()),
                             ),
@@ -1515,22 +1563,26 @@ fn raycast_impl<E: ElementType>(
                         }
                     };
 
-                    let new_state = match progress_state.unpack() {
-                        RaycastingState::Empty | RaycastingState::RenderingPreview => {
-                            if timed_out {
-                                RaycastingState::RenderingPreview
-                            } else {
-                                RaycastingState::PreviewDone
+                    let new_state = if config.quality == RaycastQuality::PreviewOnly {
+                        RaycastingState::PreviewDone
+                    } else {
+                        match progress_state.unpack() {
+                            RaycastingState::Empty | RaycastingState::RenderingPreview => {
+                                if timed_out {
+                                    RaycastingState::RenderingPreview
+                                } else {
+                                    RaycastingState::PreviewDone
+                                }
                             }
-                        }
-                        RaycastingState::PreviewDone | RaycastingState::RenderingFull => {
-                            if timed_out {
-                                RaycastingState::RenderingFull
-                            } else {
-                                RaycastingState::Done
+                            RaycastingState::PreviewDone | RaycastingState::RenderingFull => {
+                                if timed_out {
+                                    RaycastingState::RenderingFull
+                                } else {
+                                    RaycastingState::Done
+                                }
                             }
+                            RaycastingState::Done => RaycastingState::Done,
                         }
-                        RaycastingState::Done => RaycastingState::Done,
                     };
                     //println!("{:?} -> {:?}", progress_state.unpack(), new_state);
                     *progress_state = new_state.into();

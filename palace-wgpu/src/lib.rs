@@ -24,6 +24,22 @@ use palace_core::gpu::{
 
 pub const PAGE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Pack independent 64-lane pixel groups into a device-bounded rectangle. The shader
+/// flattens both dimensions, so large frames retain exactly the same per-pixel kernel.
+fn scene_dispatch_workgroups(pixels: usize, limit: u32) -> Result<[u32; 3], String> {
+    if pixels == 0 || limit == 0 {
+        return Err("scene DVR dispatch requires nonzero pixels and workgroup limit".into());
+    }
+    let groups = u64::try_from(pixels.div_ceil(64))
+        .map_err(|_| "scene DVR workgroup count overflows u64")?;
+    let y = groups.div_ceil(u64::from(limit));
+    if y > u64::from(limit) {
+        return Err("scene DVR dispatch exceeds two-dimensional device bounds".into());
+    }
+    let x = groups.div_ceil(y);
+    Ok([x as u32, y as u32, 1])
+}
+
 /// Recorder bound to one already-admitted WGPU device and queue.
 pub struct WgpuOperatorRecorder<'a> {
     device: &'a wgpu::Device,
@@ -332,6 +348,7 @@ impl WgpuRuntimeRecorder {
             request_probes,
             Some((packet, camera, skip_integrated_surfaces)),
             None,
+            None,
         )
     }
 
@@ -347,6 +364,7 @@ impl WgpuRuntimeRecorder {
             palace_core::gpu::world_annotation::WorldAnnotationCamera,
             bool,
         )>,
+        meshes: Option<&palace_core::gpu::world_mesh::IndexedWorldMeshPacket>,
         overlays: Option<&palace_core::gpu::scene_overlay::SceneOverlayPacket>,
     ) -> Result<(PortableFrameAttachments, Vec<u32>, Vec<u32>), String> {
         let annotations = annotations.map(|(packet, camera, skip)| {
@@ -356,6 +374,7 @@ impl WgpuRuntimeRecorder {
                 packet,
                 camera,
                 skip,
+                meshes,
             )
         });
         let overlays = overlays.map(|packet| {
@@ -404,6 +423,7 @@ impl WgpuRuntimeRecorder {
             palace_core::gpu::world_annotation::WorldAnnotationCamera,
             bool,
         )>,
+        meshes: Option<&palace_core::gpu::world_mesh::IndexedWorldMeshPacket>,
     ) -> Result<PortableFrameAttachments, String> {
         if overlays.is_some() && frame.annotation_revision.is_some() {
             return Err("detection overlays must precede vector annotations".into());
@@ -438,7 +458,7 @@ impl WgpuRuntimeRecorder {
             .map(|(p, camera, skip)| {
                 self.world_annotations
                     .get_or_init(|| world_annotations::WorldAnnotationRenderer::new(&self.device))
-                    .encode_scene(
+                    .encode_scene_with_mesh(
                         &self.device,
                         &self.queue,
                         &mut encoder,
@@ -448,6 +468,7 @@ impl WgpuRuntimeRecorder {
                         p,
                         camera,
                         skip,
+                        meshes,
                     )
             })
             .transpose()?;
@@ -485,19 +506,34 @@ impl WgpuRuntimeRecorder {
         packet: &palace_core::gpu::world_annotation::WorldAnnotationPacket,
         camera: palace_core::gpu::world_annotation::WorldAnnotationCamera,
         skip_integrated_surfaces: bool,
+        mesh: Option<&palace_core::gpu::world_mesh::IndexedWorldMeshPacket>,
     ) -> Result<PortableFrameAttachments, String> {
         let renderer = self
             .world_annotations
             .get_or_init(|| world_annotations::WorldAnnotationRenderer::new(&self.device));
-        let (mut result, _) = renderer.composite_reference_with_surface_mode(
-            &self.device,
-            &self.queue,
-            frame,
-            packet,
-            camera,
-            skip_integrated_surfaces,
-        )?;
-        result.annotation_revision = Some(packet.cache_id());
+        let (mut result, _) = if let Some(mesh) = mesh {
+            // Hidden image volumes contain no integrated surfaces, so the retained mesh uses the
+            // same depth-aware indexed pass over an empty paired colour/depth attachment.
+            renderer.composite_reference_with_mesh(
+                &self.device,
+                &self.queue,
+                frame,
+                packet,
+                mesh,
+                camera,
+            )?
+        } else {
+            renderer.composite_reference_with_surface_mode(
+                &self.device,
+                &self.queue,
+                frame,
+                packet,
+                camera,
+                skip_integrated_surfaces,
+            )?
+        };
+        result.annotation_revision =
+            Some(mesh.map_or_else(|| packet.cache_id(), |mesh| mesh.geometry_revision()));
         result.scene_overlay_revision = frame.scene_overlay_revision;
         Ok(result)
     }
@@ -726,6 +762,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
             &palace_core::gpu::world_annotation::WorldAnnotationPacket,
             palace_core::gpu::world_annotation::WorldAnnotationCamera,
             bool,
+            Option<&palace_core::gpu::world_mesh::IndexedWorldMeshPacket>,
         )>,
         overlays: Option<(
             &scene_overlays::SceneOverlayRenderer,
@@ -931,12 +968,11 @@ impl<'a> WgpuOperatorRecorder<'a> {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, group.as_ref(), &[]);
-            pass.dispatch_workgroups(
-                u32::try_from(pixels.div_ceil(64))
-                    .map_err(|_| "portable scene DVR dispatch overflows u32")?,
-                1,
-                1,
-            );
+            let groups = scene_dispatch_workgroups(
+                pixels,
+                self.device.limits().max_compute_workgroups_per_dimension,
+            )?;
+            pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
         }
         if let Some(timestamps) = timestamps {
             encoder.write_timestamp(timestamps, 1);
@@ -947,8 +983,8 @@ impl<'a> WgpuOperatorRecorder<'a> {
             })
             .transpose()?;
         let annotation_pass = annotations
-            .map(|(renderer, packet, camera, skip)| {
-                renderer.encode_scene(
+            .map(|(renderer, packet, camera, skip, mesh)| {
+                renderer.encode_scene_with_mesh(
                     self.device,
                     self.queue,
                     &mut encoder,
@@ -958,6 +994,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
                     packet,
                     camera,
                     skip,
+                    mesh,
                 )
             })
             .transpose()?;
@@ -1027,7 +1064,7 @@ impl<'a> WgpuOperatorRecorder<'a> {
         let decode_started = Instant::now();
         let (mut rendered, trace) =
             scene_frame_from_output(input.width, input.height, &values[..output_words])?;
-        rendered.annotation_revision = annotations.map(|(_, packet, _, _)| packet.cache_id());
+        rendered.annotation_revision = annotations.map(|(_, packet, _, _, _)| packet.cache_id());
         rendered.scene_overlay_revision = overlays.map(|(_, packet)| packet.cache_id());
         drop(overlay_pass);
         if let Some(phases) = self.scene_host_phases {
@@ -2775,6 +2812,21 @@ mod tests {
         PortableResidencyTag, ProjectedAnnotationPrimitive,
     };
 
+    #[test]
+    fn scene_dispatch_bounds_cover_large_frames_without_duplicate_pixels() {
+        let limit = 65535u32;
+        for pixels in [1usize, 64, 65, 65535 * 64, 65535 * 64 + 1, 16 * 1024 * 1024] {
+            let groups = scene_dispatch_workgroups(pixels, limit).unwrap();
+            assert!(groups[0] <= limit && groups[1] <= limit && groups[2] == 1);
+            let dispatched = groups[0] as usize * groups[1] as usize * 64;
+            assert!(dispatched >= pixels);
+            assert!(dispatched - pixels < groups[1] as usize * 64);
+        }
+        assert!(scene_dispatch_workgroups(65535 * 64 + 1, limit).unwrap()[1] > 1);
+        assert!(scene_dispatch_workgroups(65, 1).is_err());
+        assert!(scene_dispatch_workgroups(1, 0).is_err());
+    }
+
     fn local_device() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter =
@@ -2856,6 +2908,101 @@ mod tests {
             "{}",
             scene_divergence_report(&actual, &expected, &trace)
         );
+    }
+
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn compact_camera_matches_explicit_rays_with_surfaces_and_translated_bounds() {
+        use palace_core::gpu::{PortableDvrCamera, PortableDvrRayTable, PortableSurfaceEvent};
+        let (device, queue) = local_device();
+        let recorder = WgpuRuntimeRecorder::new(device, queue);
+        for (width, height) in [(65, 49), (96, 72)] {
+            for origin in [[0., 0., -6.], [2., 3., -6.]] {
+                let minimum = [origin[0] - 1., origin[1] - 1., 0.];
+                let maximum = [origin[0] + 1., origin[1] + 1., 3.];
+                for right in [[0., 0., 1.], [0., 0., -1.]] {
+                    let camera = PortableDvrCamera::new(
+                        width,
+                        height,
+                        origin,
+                        [1., 0., 0.],
+                        right,
+                        [0., 1., 0.],
+                        0.4,
+                        minimum,
+                        maximum,
+                    )
+                    .unwrap();
+                    let table = PortableDvrRayTable::from_camera(camera);
+                    let volume = PortableDvrVolumeLevel::new(
+                        [4, 4, 6],
+                        minimum,
+                        maximum,
+                        vec![PortableTensorPage::new(1, vec![1; 96]).unwrap()],
+                    )
+                    .unwrap();
+                    let channel = PortableDvrSceneChannel::new(
+                        volume,
+                        PortableTransferFunction::new(0., 2., vec![[0; 4], [255, 40, 10, 100]])
+                            .unwrap(),
+                    );
+                    let layers = vec![PortableDvrSceneLayer::new(vec![channel]).unwrap()];
+                    let compact = PortableDvrSceneFrameInput::with_ray_table(
+                        width,
+                        height,
+                        layers.clone(),
+                        table.clone(),
+                        0.2,
+                        1.,
+                    )
+                    .unwrap();
+                    let packed = compact.to_gpu_input_without_page_words().unwrap();
+                    assert_eq!(packed.rays.len(), 32);
+                    assert_eq!(packed.ray_encoding, 3);
+                    let explicit = PortableDvrSceneFrameInput::new(
+                        width,
+                        height,
+                        layers,
+                        table.to_vec(),
+                        0.2,
+                        1.,
+                    )
+                    .unwrap();
+                    for surfaces in [false, true] {
+                        let apply = |input: PortableDvrSceneFrameInput| {
+                            if surfaces {
+                                input
+                                    .with_surface_events(vec![
+                                        Some(PortableSurfaceEvent {
+                                            distance: 7.5,
+                                            color_srgb: [0, 255, 0],
+                                            opacity: 0.5
+                                        });
+                                        (width * height) as usize
+                                    ])
+                                    .unwrap()
+                            } else {
+                                input
+                            }
+                        };
+                        let compact = recorder
+                            .record_dvr_scene_frame(&apply(compact.clone()))
+                            .unwrap();
+                        let explicit = recorder
+                            .record_dvr_scene_frame(&apply(explicit.clone()))
+                            .unwrap();
+                        assert_eq!(compact.rgba,explicit.rgba,"camera colour {width}x{height} {origin:?} {right:?} surfaces={surfaces}");
+                        for (a, b) in compact
+                            .first_opacity_distance
+                            .iter()
+                            .zip(&explicit.first_opacity_distance)
+                        {
+                            assert!(a == b || (a - b).abs() < 1e-4, "camera depth {a} vs {b}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

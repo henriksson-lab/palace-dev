@@ -1,6 +1,6 @@
 // Portable projection -> tile binning -> deterministic nearest-fragment compositing.
 // No 64-bit atomics and no per-pixel scan of the complete primitive collection.
-struct Params { dims:vec4u, bins:vec4u, origin:vec4f, forward:vec4f, right:vec4f, up:vec4f, radius_axes:array<vec4f,3>, limits:vec4u, };
+struct Params { dims:vec4u, bins:vec4u, origin:vec4f, forward:vec4f, right:vec4f, up:vec4f, radius_axes:array<vec4f,3>, limits:vec4u, mesh:vec4u, };
 @group(0) @binding(0) var<storage,read> source:array<u32>;
 @group(0) @binding(1) var<storage,read_write> projected:array<u32>;
 @group(0) @binding(2) var<storage,read_write> depth_keys:array<atomic<u32>>;
@@ -9,7 +9,20 @@ struct Params { dims:vec4u, bins:vec4u, origin:vec4f, forward:vec4f, right:vec4f
 @group(0) @binding(5) var<storage,read_write> frame:array<u32>;
 @group(0) @binding(6) var<uniform> p:Params;
 @group(0) @binding(7) var<storage,read_write> winners:array<atomic<u32>>;
-fn vertex(base:u32)->vec3f {return vec3f(bitcast<f32>(source[base]),bitcast<f32>(source[base+1u]),bitcast<f32>(source[base+2u]));}
+@group(0) @binding(8) var<storage,read> mesh_data:array<u32>;
+fn annotation_count()->u32{return p.limits.y;}
+fn is_mesh(i:u32)->bool{return i>=annotation_count();}
+fn mesh_face(i:u32)->u32{return i-annotation_count();}
+fn mesh_face_word(i:u32,k:u32)->u32{return mesh_data[p.mesh.x+mesh_face(i)*4u+k];}
+fn mesh_style_word(i:u32,k:u32)->u32{return mesh_data[p.mesh.y+mesh_face_word(i,3u)*4u+k];}
+fn primitive_flags(i:u32)->u32{if(is_mesh(i)){return 3u;}return source[i*13u];}
+fn primitive_id(i:u32)->u32{if(is_mesh(i)){return mesh_style_word(i,0u);}return source[i*13u+1u];}
+fn primitive_color(i:u32)->u32{if(is_mesh(i)){return mesh_style_word(i,1u);}return source[i*13u+2u];}
+fn mesh_flags(i:u32)->u32{return mesh_style_word(i,2u);}
+fn annotation_vertex(base:u32)->vec3f{return vec3f(bitcast<f32>(source[base]),bitcast<f32>(source[base+1u]),bitcast<f32>(source[base+2u]));}
+fn mesh_vertex(index:u32)->vec3f{let base=index*6u;return vec3f(bitcast<f32>(mesh_data[base]),bitcast<f32>(mesh_data[base+1u]),bitcast<f32>(mesh_data[base+2u]));}
+fn mesh_normal(index:u32)->vec3f{let base=index*6u+3u;return vec3f(bitcast<f32>(mesh_data[base]),bitcast<f32>(mesh_data[base+1u]),bitcast<f32>(mesh_data[base+2u]));}
+fn primitive_vertex(i:u32,k:u32)->vec3f{if(is_mesh(i)){return mesh_vertex(mesh_face_word(i,k));}return annotation_vertex(i*13u+4u+k*3u);}
 fn finite(v:vec3f)->bool{return all(abs(v)<=vec3f(3.402823466e38));}
 fn project(v:vec3f)->vec4f {
  let d=v-p.origin.xyz;let z=dot(d,p.forward.xyz);if(z<=0.000001){return vec4f(0.);}
@@ -32,10 +45,14 @@ fn reserve(counter:u32,amount:u32,limit:u32,flag:u32)->u32 {
 @compute @workgroup_size(64) fn project_bin(@builtin(global_invocation_id) id:vec3u) {
  let i=id.x;if(i>=p.dims.z){return;}atomicAdd(&counters[2],1u);
  let src=i*13u;let dst=i*16u;projected[dst+14u]=0u;
- let flags=source[src];let kind=flags&255u;
- if(kind==3u && p.bins.w!=0u && source[src+1u]>0x80000000u){return;}
- if((source[src+2u]>>24u)==255u){return;}
- var wa=vertex(src+4u);var wb=vertex(src+7u);let wc=vertex(src+10u);
+ let flags=primitive_flags(i);let kind=flags&255u;
+ // Only legacy sparse surface triangles can already have been integrated by the volume
+ // ray-march. Indexed mesh assets are a separate retained annotation path even though their
+ // stable renderer IDs occupy the same high range.
+ if(!is_mesh(i)&&kind==3u&&p.bins.w!=0u&&primitive_id(i)>0x80000000u){return;}
+ if((primitive_color(i)>>24u)==255u){return;}
+ var wa=primitive_vertex(i,0u);var wb=primitive_vertex(i,1u);let wc=primitive_vertex(i,2u);
+ if(is_mesh(i)&&(mesh_flags(i)&1u)==0u){let n=cross(wb-wa,wc-wa);if(dot(n,p.origin.xyz-(wa+wb+wc)/3.)<=0.){return;}}
  let near=0.000002;
  let za=dot(wa-p.origin.xyz,p.forward.xyz);let zb=dot(wb-p.origin.xyz,p.forward.xyz);
  if(kind==2u){
@@ -48,7 +65,7 @@ fn reserve(counter:u32,amount:u32,limit:u32,flag:u32)->u32 {
  if(a.w==0. || b.w==0. || c.w==0.){
   if(kind==3u && (a.w!=0. || b.w!=0. || c.w!=0.)){atomicOr(&counters[1],4u);}return;
  }
- var radius=bitcast<f32>(source[src+3u]);
+ var radius=0.;if(!is_mesh(i)){radius=bitcast<f32>(source[src+3u]);}
  if(kind==3u){radius=0.;}else{
   if((flags&512u)==0u){
    let center=select(wa,(wa+wb)*0.5,kind==2u);let cp=project(center);var rr=0.;
@@ -80,12 +97,16 @@ fn cross2(a:vec3f,b:vec3f,pixel:vec2f)->f32{return (pixel.x-a.x)*(b.y-a.y)-(pixe
 fn coverage(i:u32,pixel:vec2f)->f32{
  let miss=bitcast<f32>(0x7f800000u);let x=u32(pixel.x);let y=u32(pixel.y);let dst=i*16u;
  if(x<projected[dst+10u]||y<projected[dst+11u]||x>=projected[dst+12u]||y>=projected[dst+13u]){return miss;}
- let src=i*13u;let flags=source[src];let kind=flags&255u;let radius=bitcast<f32>(projected[dst+9u]);
+ let flags=primitive_flags(i);let kind=flags&255u;let radius=bitcast<f32>(projected[dst+9u]);
  let a=projected_vertex(dst);let b=projected_vertex(dst+3u);let c=projected_vertex(dst+6u);var hit=a.z;
  if(kind==1u){if(distance(pixel,a.xy)>radius){return miss;}}
  else if(kind==2u){let along=b.xy-a.xy;let squared=dot(along,along);var t=0.;if(squared>0.){t=clamp(dot(pixel-a.xy,along)/squared,0.,1.);}if(distance(pixel,a.xy+t*along)>radius){return miss;}hit=a.z+t*(b.z-a.z);}
  else{let ab=cross2(a,b,pixel);let bc=cross2(b,c,pixel);let ca=cross2(c,a,pixel);let den=cross2(a,b,c.xy);
   if(!((ab>=0.&&bc>=0.&&ca>=0.)||(ab<=0.&&bc<=0.&&ca<=0.))||abs(den)<=0.000001){return miss;}
+  if(is_mesh(i)&&(mesh_flags(i)&4u)!=0u){
+   let edge_distance=min(distance(pixel,a.xy+clamp(dot(pixel-a.xy,b.xy-a.xy)/max(dot(b.xy-a.xy,b.xy-a.xy),0.000001),0.,1.)*(b.xy-a.xy)),min(distance(pixel,b.xy+clamp(dot(pixel-b.xy,c.xy-b.xy)/max(dot(c.xy-b.xy,c.xy-b.xy),0.000001),0.,1.)*(c.xy-b.xy)),distance(pixel,c.xy+clamp(dot(pixel-c.xy,a.xy-c.xy)/max(dot(a.xy-c.xy,a.xy-c.xy),0.000001),0.,1.)*(a.xy-c.xy))));
+   if(edge_distance>1.25){return miss;}
+  }
   hit=a.z+cross2(a,c,pixel)/(-den)*(b.z-a.z)+ab/den*(c.z-a.z);
  }
  if((flags&0x80000000u)!=0u){hit=0.;}
@@ -110,8 +131,14 @@ fn raster_tile(group:vec3u,local:vec3u,choose_id:bool){
 @compute @workgroup_size(8,8) fn resolve(@builtin(global_invocation_id) id:vec3u){
  let x=id.x;let y=id.y;if(x>=p.dims.x||y>=p.dims.y||atomicLoad(&counters[1])!=0u){return;}
  let at=y*p.dims.x+x;let best=atomicLoad(&winners[at]);if(best==0xffffffffu){return;}
- let color=source[best*13u+2u];let alpha=1.-f32(color>>24u)/255.;let dst=frame[at];let dst_alpha=f32(dst>>24u)/255.;let out_alpha=alpha+dst_alpha*(1.-alpha);
- let rgb=vec3f(f32((color>>16u)&255u),f32((color>>8u)&255u),f32(color&255u));let bg=vec3f(f32(dst&255u),f32((dst>>8u)&255u),f32((dst>>16u)&255u));
+ let color=primitive_color(best);let alpha=1.-f32(color>>24u)/255.;let dst=frame[at];let dst_alpha=f32(dst>>24u)/255.;let out_alpha=alpha+dst_alpha*(1.-alpha);
+ var shade=1.;if(is_mesh(best)){
+  let base=best*16u;let a=projected_vertex(base);let b=projected_vertex(base+3u);let c=projected_vertex(base+6u);let pixel=vec2f(vec2u(x,y));let den=cross2(a,b,c.xy);
+  var n=normalize(cross(primitive_vertex(best,1u)-primitive_vertex(best,0u),primitive_vertex(best,2u)-primitive_vertex(best,0u)));
+  if((mesh_flags(best)&2u)!=0u&&abs(den)>0.000001){let wb=cross2(a,c,pixel)/(-den);let wc=cross2(a,b,pixel)/den;let wa=1.-wb-wc;n=normalize(wa*mesh_normal(mesh_face_word(best,0u))+wb*mesh_normal(mesh_face_word(best,1u))+wc*mesh_normal(mesh_face_word(best,2u)));}
+  let lambert=select(max(0.,dot(n,-p.forward.xyz)),abs(dot(n,p.forward.xyz)),(mesh_flags(best)&1u)!=0u);shade=0.25+0.75*lambert;
+ }
+ let rgb=shade*vec3f(f32((color>>16u)&255u),f32((color>>8u)&255u),f32(color&255u));let bg=vec3f(f32(dst&255u),f32((dst>>8u)&255u),f32((dst>>16u)&255u));
  let out_rgb=vec3u(round(clamp((rgb*alpha+bg*dst_alpha*(1.-alpha))/out_alpha,vec3f(0.),vec3f(255.))));
  frame[at]=out_rgb.x|(out_rgb.y<<8u)|(out_rgb.z<<16u)|(u32(round(out_alpha*255.))<<24u);
 }
