@@ -11,7 +11,7 @@ use std::{
 };
 
 pub use palace_core::gpu::ProjectedAnnotationPrimitive;
-pub use palace_core::operators::raycaster::{RenderMode, Shading};
+pub use palace_core::operators::raycaster::{RayDisplacement, RenderMode, Shading};
 pub use palace_core::transfunc::TransFuncOperator;
 use palace_core::{
     array::{ImageMetaData, VolumeMetaData},
@@ -23,8 +23,9 @@ use palace_core::{
     operators::{
         self,
         raycaster::{
-            entry_exit_points, raycast, raycast_multi, raycast_multi_placed, CameraState,
-            CompositingMode, RaycastQuality, RaycasterConfig,
+            entry_exit_points, raycast, raycast_multi, raycast_multi_placed,
+            raycast_multi_placed_displaced, CameraState, CompositingMode,
+            RaycastQuality, RaycasterConfig,
         },
         rechunk::{rechunk, ChunkSize},
         slice::{slice_and_squash_embedded, Range},
@@ -300,6 +301,58 @@ pub struct ScalarTransfer {
     /// Rows use Palace's native Z,Y,X coordinate order. Keeping placement beside the immutable
     /// scalar selection lets the native graph move the volume without resampling its chunks.
     pub placement: ScalarPlacement,
+    /// Optional B-spline displacement registered with [`register_scalar_displacement`].
+    pub displacement: Option<ScalarDisplacementKey>,
+}
+
+/// Content key of a registered [`RayDisplacement`]. `ScalarTransfer` stays `Copy` and its
+/// equality (the render-graph cache authority) changes exactly when the field content changes.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ScalarDisplacementKey(u64);
+
+const MAX_REGISTERED_DISPLACEMENTS: usize = 256;
+
+static DISPLACEMENTS: std::sync::Mutex<
+    std::collections::VecDeque<(ScalarDisplacementKey, std::sync::Arc<RayDisplacement>)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Register a displacement field for use by native scalar transfers. Registering identical
+/// content returns the same key; the most recent fields are retained.
+pub fn register_scalar_displacement(field: RayDisplacement) -> ScalarDisplacementKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    field.axes.hash(&mut hasher);
+    field.shape.hash(&mut hasher);
+    for value in field
+        .origin
+        .iter()
+        .chain(&field.spacing)
+        .chain(&field.physical_offset_xyz)
+        .chain(std::iter::once(&field.unit_scale))
+        .chain(field.coefficients.iter())
+    {
+        value.to_bits().hash(&mut hasher);
+    }
+    let key = ScalarDisplacementKey(hasher.finish());
+    let mut registry = DISPLACEMENTS.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(index) = registry.iter().position(|(existing, _)| *existing == key) {
+        let entry = registry.remove(index).expect("indexed entry exists");
+        registry.push_back(entry);
+    } else {
+        registry.push_back((key, std::sync::Arc::new(field)));
+        while registry.len() > MAX_REGISTERED_DISPLACEMENTS {
+            registry.pop_front();
+        }
+    }
+    key
+}
+
+fn registered_displacement(key: ScalarDisplacementKey) -> Option<RayDisplacement> {
+    let registry = DISPLACEMENTS.lock().unwrap_or_else(|poison| poison.into_inner());
+    registry
+        .iter()
+        .find(|(existing, _)| *existing == key)
+        .map(|(_, field)| field.as_ref().clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -566,6 +619,7 @@ impl PersistentFrameRenderer {
             opacity_reference_scale: 1.0,
             render_mode: ScalarRenderMode::Volume,
             placement: ScalarPlacement::IDENTITY,
+            displacement: None,
         };
         let frame = render_volume_with_camera_frame_using(
             volume.clone(),
@@ -960,7 +1014,10 @@ impl PersistentFrameRenderer {
         ),
         FrameError,
     > {
-        if !(2..=4).contains(&sources.len())
+        // A single source uses this placed-scene path only when it carries a displacement.
+        let displaced_single =
+            sources.len() == 1 && transfers.first().is_some_and(|t| t.displacement.is_some());
+        if !((2..=4).contains(&sources.len()) || displaced_single)
             || sources.len() != transfers.len()
             || transfers
                 .iter()
@@ -2227,6 +2284,7 @@ fn render_volumes_with_camera_frame_using<E: ElementType>(
             .iter()
             .skip(1)
             .all(|transfer| transfer.placement == transfers[0].placement)
+        && transfers.iter().all(|transfer| transfer.displacement.is_none())
     {
         let entry_exit = entry_exit_points(
             volumes[0].fine_metadata(),
@@ -2325,10 +2383,30 @@ fn render_volumes_with_camera_frame_using<E: ElementType>(
         render_mode: RenderMode::Volume,
         ..RaycasterConfig::default()
     };
+    let displacements = transfers
+        .iter()
+        .map(|transfer| {
+            transfer
+                .displacement
+                .map(|key| registered_displacement(key).ok_or(FrameError::InvalidTransfer))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let transfer_operators = transfers
         .into_iter()
         .map(ScalarTransfer::operator)
         .collect::<Result<Vec<_>, _>>()?;
+    if displacements.iter().any(Option::is_some) {
+        return Ok(raycast_multi_placed_displaced(
+            volumes,
+            entry_exit,
+            transfer_operators,
+            source_from_ray,
+            ray_box_extent,
+            config,
+            displacements,
+        )?);
+    }
     Ok(raycast_multi_placed(
         volumes,
         entry_exit,
@@ -2856,6 +2934,7 @@ mod tests {
                         ])
                         .unwrap()
                     },
+                    displacement: None,
                 })
                 .collect();
             let frame = render_volumes_with_camera_frame(
@@ -2930,6 +3009,7 @@ mod tests {
                     opacity_reference_scale: 1.,
                     render_mode: ScalarRenderMode::Volume,
                     placement: ScalarPlacement::IDENTITY,
+                    displacement: None,
                 })
                 .collect();
             // Normalize the first source's level count without changing its finest data.

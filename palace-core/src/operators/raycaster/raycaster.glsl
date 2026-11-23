@@ -94,6 +94,63 @@ layout(std430, binding = 7) buffer PreviousScalarBuffer {
 } state_previous;
 #endif
 
+#ifdef DISPLACEMENT_BINDING
+// Per-channel uniform cubic B-spline displacement (pull-back). Header: 16 floats per channel:
+// enabled, axis_a, axis_b, nx, ny, origin_a, origin_b, inv_spacing_a, inv_spacing_b,
+// offset_x, offset_y, offset_z (added to the source-physical point to obtain the field frame),
+// unit_scale (field units -> source physical units), coefficient offset, 0, 0.
+// Coefficients: row-major (ny, nx) interleaved [d_a, d_b].
+layout(std430, binding = DISPLACEMENT_BINDING) buffer DisplacementBuffer {
+    float values[];
+} displacement;
+
+vec4 bspline_weights(float f) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    return vec4((1.0 - f) * (1.0 - f) * (1.0 - f), 3.0 * f3 - 6.0 * f2 + 4.0,
+                -3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0, f3) / 6.0;
+}
+
+vec3 displace_point(uint channel, vec3 p) {
+    uint h = channel * 16u;
+    if(displacement.values[h] < 0.5) {
+        return p;
+    }
+    int axis_a = int(displacement.values[h + 1u]);
+    int axis_b = int(displacement.values[h + 2u]);
+    int nx = int(displacement.values[h + 3u]);
+    int ny = int(displacement.values[h + 4u]);
+    vec3 q = p + vec3(displacement.values[h + 9u], displacement.values[h + 10u],
+                      displacement.values[h + 11u]);
+    vec2 t = (vec2(q[axis_a], q[axis_b]) - vec2(displacement.values[h + 5u], displacement.values[h + 6u]))
+        * vec2(displacement.values[h + 7u], displacement.values[h + 8u]);
+    vec2 b = floor(t);
+    vec4 wx = bspline_weights(t.x - b.x);
+    vec4 wy = bspline_weights(t.y - b.y);
+    ivec2 base = ivec2(b) - 1;
+    uint coefficients = uint(displacement.values[h + 13u]);
+    vec2 d = vec2(0.0);
+    for(int a = 0; a < 4; ++a) {
+        int i = base.y + a;
+        if(i < 0 || i >= ny) continue;
+        for(int c = 0; c < 4; ++c) {
+            int j = base.x + c;
+            if(j < 0 || j >= nx) continue;
+            uint at = coefficients + 2u * uint(i * nx + j);
+            d += wy[a] * wx[c] * vec2(displacement.values[at], displacement.values[at + 1u]);
+        }
+    }
+    d *= displacement.values[h + 12u];
+    p[axis_a] += d.x;
+    p[axis_b] += d.y;
+    return p;
+}
+#else
+vec3 displace_point(uint channel, vec3 p) {
+    return p;
+}
+#endif
+
 declare_push_consts(consts);
 
 struct EEPoint {
@@ -483,7 +540,7 @@ void main()
                     m_in.chunk_size = level.chunk_size.vals;
 
                     vec3 p_ray = start + t*dir;
-                    vec3 p = source_from_ray_point(level, p_ray);
+                    vec3 p = displace_point(0u, source_from_ray_point(level, p_ray));
                     vec3 source_dir = source_from_ray_direction(level, dir);
 
                     vec3 pos_voxel_g = round(world_to_voxel(p, level));
@@ -596,7 +653,8 @@ void main()
                             TensorMetaData(3) channel_metadata;
                             channel_metadata.dimensions = channel_level.dimensions.vals;
                             channel_metadata.chunk_size = channel_level.chunk_size.vals;
-                            vec3 channel_point = source_from_ray_point(channel_level, p_ray);
+                            vec3 channel_point = displace_point(
+                                channel, source_from_ray_point(channel_level, p_ray));
                             vec3 channel_voxel = round(world_to_voxel(channel_point, channel_level));
                             float[3] channel_position = from_glsl(channel_voxel);
                             INPUT_DTYPE channel_intensity_raw;

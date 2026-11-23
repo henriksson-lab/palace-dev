@@ -33,7 +33,7 @@ use crate::{
     },
     Error,
 };
-use id::Identify;
+use id::{Id, Identify};
 
 #[cfg(feature = "python")]
 use crate::array::{PyTensorEmbeddingData, PyTensorMetaData};
@@ -786,6 +786,7 @@ pub fn raycast<E: ElementType>(
         vec![Matrix::<D4, f32>::identity(D4::new())],
         Vector::<D3, f32>::fill(0.0),
         config,
+        vec![None],
     )
 }
 
@@ -823,6 +824,126 @@ pub fn raycast_multi<E: ElementType>(
     )
 }
 
+/// Uniform cubic B-spline displacement of one source, applied in the raycaster as a pull-back:
+/// the source is sampled at `p + D(p)` where `p` is the source-physical sample position.
+/// `D` is evaluated in a field frame offset from source-physical coordinates by
+/// `physical_offset_xyz`, along `axes` (0 = x, 1 = y, 2 = z), constant along the third axis,
+/// and multiplied by `unit_scale` to convert field units into source-physical units. Control
+/// points outside the grid are zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RayDisplacement {
+    pub axes: [u32; 2],
+    pub origin: [f32; 2],
+    pub spacing: [f32; 2],
+    /// `[nx, ny]`.
+    pub shape: [u32; 2],
+    pub physical_offset_xyz: [f32; 3],
+    pub unit_scale: f32,
+    /// Row-major `(ny, nx)` interleaved `[d_a, d_b]`.
+    pub coefficients: std::sync::Arc<[f32]>,
+}
+
+impl Identify for RayDisplacement {
+    fn id(&self) -> Id {
+        let mut words = Vec::with_capacity(12 + self.coefficients.len());
+        words.extend([
+            f32::from_bits(self.axes[0]),
+            f32::from_bits(self.axes[1]),
+            self.origin[0],
+            self.origin[1],
+            self.spacing[0],
+            self.spacing[1],
+            f32::from_bits(self.shape[0]),
+            f32::from_bits(self.shape[1]),
+            self.physical_offset_xyz[0],
+            self.physical_offset_xyz[1],
+            self.physical_offset_xyz[2],
+            self.unit_scale,
+        ]);
+        words.extend_from_slice(&self.coefficients);
+        Id::from_data(bytemuck::cast_slice(&words))
+    }
+}
+
+impl RayDisplacement {
+    fn valid(&self) -> bool {
+        self.axes.iter().all(|axis| *axis < 3)
+            && self.axes[0] != self.axes[1]
+            && self.shape.iter().all(|value| *value > 0)
+            && self.coefficients.len() == 2 * self.shape[0] as usize * self.shape[1] as usize
+            && self
+                .origin
+                .iter()
+                .chain(&self.physical_offset_xyz)
+                .chain(std::iter::once(&self.unit_scale))
+                .chain(self.coefficients.iter())
+                .all(|value| value.is_finite())
+            && self.spacing.iter().all(|value| value.is_finite() && *value > 0.0)
+    }
+
+    fn encode(displacements: &[Option<RayDisplacement>], channels: usize) -> Vec<f32> {
+        let mut words = vec![0.0f32; 16 * channels];
+        for (channel, displacement) in displacements.iter().enumerate().take(channels) {
+            let Some(displacement) = displacement else {
+                continue;
+            };
+            let offset = words.len();
+            let h = channel * 16;
+            words[h] = 1.0;
+            words[h + 1] = displacement.axes[0] as f32;
+            words[h + 2] = displacement.axes[1] as f32;
+            words[h + 3] = displacement.shape[0] as f32;
+            words[h + 4] = displacement.shape[1] as f32;
+            words[h + 5] = displacement.origin[0];
+            words[h + 6] = displacement.origin[1];
+            words[h + 7] = 1.0 / displacement.spacing[0];
+            words[h + 8] = 1.0 / displacement.spacing[1];
+            words[h + 9] = displacement.physical_offset_xyz[0];
+            words[h + 10] = displacement.physical_offset_xyz[1];
+            words[h + 11] = displacement.physical_offset_xyz[2];
+            words[h + 12] = displacement.unit_scale;
+            words[h + 13] = offset as f32;
+            words.extend_from_slice(&displacement.coefficients);
+        }
+        words
+    }
+}
+
+/// As [`raycast_multi_placed`], with an optional B-spline displacement per source.
+pub fn raycast_multi_placed_displaced<E: ElementType>(
+    inputs: Vec<LODVolumeOperator<E>>,
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    transfers: Vec<TransFuncOperator>,
+    source_from_ray: Vec<Matrix<D4, f32>>,
+    ray_box_extent: Vector<D3, f32>,
+    config: RaycasterConfig,
+    displacements: Vec<Option<RayDisplacement>>,
+) -> Result<FrameOperator, Error> {
+    if displacements.len() != inputs.len()
+        || displacements
+            .iter()
+            .flatten()
+            .any(|displacement| !displacement.valid())
+        || displacements
+            .iter()
+            .flatten()
+            .map(|displacement| displacement.coefficients.len())
+            .sum::<usize>()
+            > (1 << 22)
+    {
+        return Err("Palace displacement requires one valid field (or none) per source".into());
+    }
+    raycast_multi_placed_with(
+        inputs,
+        entry_exit_points,
+        transfers,
+        source_from_ray,
+        ray_box_extent,
+        config,
+        displacements,
+    )
+}
+
 /// March up to four scalar volumes in one ray coordinate frame.
 ///
 /// `source_from_ray` maps the entry/exit box's physical coordinates into each source's physical
@@ -838,6 +959,27 @@ pub fn raycast_multi_placed<E: ElementType>(
     source_from_ray: Vec<Matrix<D4, f32>>,
     ray_box_extent: Vector<D3, f32>,
     config: RaycasterConfig,
+) -> Result<FrameOperator, Error> {
+    let displacements = vec![None; inputs.len()];
+    raycast_multi_placed_with(
+        inputs,
+        entry_exit_points,
+        transfers,
+        source_from_ray,
+        ray_box_extent,
+        config,
+        displacements,
+    )
+}
+
+fn raycast_multi_placed_with<E: ElementType>(
+    inputs: Vec<LODVolumeOperator<E>>,
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    transfers: Vec<TransFuncOperator>,
+    source_from_ray: Vec<Matrix<D4, f32>>,
+    ray_box_extent: Vector<D3, f32>,
+    config: RaycasterConfig,
+    displacements: Vec<Option<RayDisplacement>>,
 ) -> Result<FrameOperator, Error> {
     if inputs.is_empty() || inputs.len() > 4 || inputs.len() != transfers.len() {
         return Err(
@@ -898,9 +1040,11 @@ pub fn raycast_multi_placed<E: ElementType>(
         source_from_ray,
         ray_box_extent,
         config,
+        displacements,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn raycast_impl<E: ElementType>(
     inputs: Vec<LODVolumeOperator<E>>,
     entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
@@ -909,6 +1053,7 @@ fn raycast_impl<E: ElementType>(
     source_from_ray: Vec<Matrix<D4, f32>>,
     ray_box_extent: Vector<D3, f32>,
     config: RaycasterConfig,
+    displacements: Vec<Option<RayDisplacement>>,
 ) -> Result<FrameOperator, Error> {
     #[repr(C)]
     #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
@@ -979,7 +1124,7 @@ fn raycast_impl<E: ElementType>(
             entry_exit_points.clone(),
             const_brick_table,
             transfers.into_iter().map(DataParam).collect::<Vec<_>>(),
-            DataParam(source_from_ray),
+            DataParam((source_from_ray, displacements)),
             DataParam(ray_box_extent),
             DataParam(config),
             DataParam(dtype),
@@ -1004,6 +1149,8 @@ fn raycast_impl<E: ElementType>(
             async move {
                 let device = ctx.preferred_device(loc);
                 let input = &inputs[0];
+                let (source_from_ray, displacements) = &**source_from_ray;
+                let has_displacement = displacements.iter().any(Option::is_some);
                 let placed_scene = !ray_box_extent.iter().all(|value| *value == 0.0);
 
                 let global_progress_state = ctx
@@ -1161,7 +1308,7 @@ fn raycast_impl<E: ElementType>(
                         **num_channels,
                         request_table_size,
                         use_table_size,
-                        DataParam(placed_scene),
+                        DataParam((placed_scene, has_displacement)),
                         // Preview-only changes CPU scheduling, not the GPU kernel.
                         DataParam(RaycasterConfig {
                             quality: RaycastQuality::Progressive,
@@ -1175,11 +1322,12 @@ fn raycast_impl<E: ElementType>(
                         num_channels,
                         request_table_size,
                         use_table_size,
-                        placed_scene,
+                        scene_flags,
                         config,
                         dtype,
                         const_table_dtype,
                     )| {
+                        let (placed_scene, has_displacement) = *scene_flags;
                         ComputePipelineBuilder::new({
                             let s = Shader::new(include_str!("raycaster.glsl"))
                                 .push_const_block::<PushConstants>()
@@ -1195,8 +1343,16 @@ fn raycast_impl<E: ElementType>(
                             } else {
                                 s
                             };
-                            let s = if *placed_scene {
+                            let s = if placed_scene {
                                 s.define("PLACED_SCENE", 1)
+                            } else {
+                                s
+                            };
+                            // Descriptor order: output, entry/exit, LODs, three ray-state
+                            // buffers, one transfer table per channel, previous scalars, then
+                            // the optional displacement table.
+                            let s = if has_displacement {
+                                s.define("DISPLACEMENT_BINDING", 7 + num_channels)
                             } else {
                                 s
                             };
@@ -1398,6 +1554,33 @@ fn raycast_impl<E: ElementType>(
                         )
                         .await
                     };
+                    let displacement_gpu = if has_displacement {
+                        let words = RayDisplacement::encode(displacements, **num_channels);
+                        let layout = Layout::array::<f32>(words.len()).unwrap();
+                        let buffer = TempRessource::new(
+                            device,
+                            ctx.submit(
+                                device
+                                    .storage
+                                    .request_allocate_raw(device, layout, flags, location),
+                            )
+                            .await,
+                        );
+                        let bytes: &[u8] = bytemuck::cast_slice(words.as_slice());
+                        unsafe {
+                            crate::vulkan::memory::copy_to_gpu(
+                                *ctx,
+                                device,
+                                bytes.as_ptr().cast(),
+                                layout,
+                                buffer.buffer,
+                            )
+                            .await
+                        };
+                        Some(buffer)
+                    } else {
+                        None
+                    };
                     let global_size = [1, chunk_size.y(), chunk_size.x()].into();
 
                     let profile_queries = if crate::raycast_profile::enabled() {
@@ -1510,6 +1693,9 @@ fn raycast_impl<E: ElementType>(
                                 descriptors.push(transfer);
                             }
                             descriptors.push(&state_previous);
+                            if let Some(buffer) = displacement_gpu.as_ref() {
+                                descriptors.push(&**buffer);
+                            }
                             let descriptor_config = DescriptorConfig::from_vec(descriptors);
 
                             let consts = PushConstants {
