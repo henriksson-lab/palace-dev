@@ -347,6 +347,24 @@ pub fn register_scalar_displacement(field: RayDisplacement) -> ScalarDisplacemen
     key
 }
 
+/// Per-axis bound on `|D|` in source physical units, in Palace's z, y, x vector order. The cubic
+/// B-spline weights are non-negative and sum to at most one (coefficients outside the grid are
+/// zero), so `|D_axis| <= unit_scale * max_k |c_axis,k|` everywhere.
+fn displacement_bound_zyx(field: &RayDisplacement) -> Vector<D3, f32> {
+    let mut bound = [0.0_f32; 3];
+    for (component, axis) in field.axes.iter().enumerate() {
+        let max = field
+            .coefficients
+            .iter()
+            .skip(component)
+            .step_by(2)
+            .fold(0.0_f32, |acc, value| acc.max(value.abs()));
+        // `axes` are x = 0, y = 1, z = 2; `Vector<D3>` stores z, y, x.
+        bound[2 - (*axis as usize).min(2)] = max * field.unit_scale.abs();
+    }
+    Vector::<D3, f32>::from(bound)
+}
+
 fn registered_displacement(key: ScalarDisplacementKey) -> Option<RayDisplacement> {
     let registry = DISPLACEMENTS.lock().unwrap_or_else(|poison| poison.into_inner());
     registry
@@ -2318,13 +2336,28 @@ fn render_volumes_with_camera_frame_using<E: ElementType>(
     // Build one physical ray box around every placed source while retaining the reference
     // volume's camera. Each source is sampled by the inverse of its rigid placement inside the
     // shared ray march; no completed 2-D frames are blended.
+    let displacements = transfers
+        .iter()
+        .map(|transfer| {
+            transfer
+                .displacement
+                .map(|key| registered_displacement(key).ok_or(FrameError::InvalidTransfer))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut scene_min = Vector::<D3, f32>::fill(f32::INFINITY);
     let mut scene_max = Vector::<D3, f32>::fill(f32::NEG_INFINITY);
-    for (volume, transfer) in volumes.iter().zip(&transfers) {
+    for ((volume, transfer), displacement) in volumes.iter().zip(&transfers).zip(&displacements) {
         let spacing = volume.fine_embedding_data().spacing;
         let extent = volume.fine_metadata().dimensions.raw().f32() * spacing;
-        let low = spacing.scale(-0.5);
-        let high = extent - spacing.scale(0.5);
+        // A displaced source shows content from up to |D| outside its undisplaced box (the scene
+        // point x samples P^-1 x + D), so march a box dilated by the field's bound.
+        let margin = displacement
+            .as_ref()
+            .map(displacement_bound_zyx)
+            .unwrap_or_else(|| Vector::<D3, f32>::fill(0.0));
+        let low = spacing.scale(-0.5) - margin;
+        let high = extent - spacing.scale(0.5) + margin;
         let source_to_scene = transfer.placement.matrix();
         for corner in 0..8 {
             let source = Vector::<D3, f32>::from(std::array::from_fn(|axis| {
@@ -2383,15 +2416,6 @@ fn render_volumes_with_camera_frame_using<E: ElementType>(
         render_mode: RenderMode::Volume,
         ..RaycasterConfig::default()
     };
-    let displacements = transfers
-        .iter()
-        .map(|transfer| {
-            transfer
-                .displacement
-                .map(|key| registered_displacement(key).ok_or(FrameError::InvalidTransfer))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let transfer_operators = transfers
         .into_iter()
         .map(ScalarTransfer::operator)
@@ -2817,6 +2841,25 @@ fn resolve_frame_gpu_with_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displacement_bound_is_per_axis_max_coefficient_in_zyx_order() {
+        let field = RayDisplacement {
+            axes: [0, 1],
+            origin: [0.0, 0.0],
+            spacing: [1.0, 1.0],
+            shape: [2, 1],
+            physical_offset_xyz: [0.0; 3],
+            unit_scale: 0.5,
+            // [d_x, d_y] per knot.
+            coefficients: std::sync::Arc::from(vec![3.0_f32, -1.0, -8.0, 2.0]),
+        };
+        let bound = displacement_bound_zyx(&field);
+        assert_eq!((bound.z(), bound.y(), bound.x()), (0.0, 1.0, 4.0));
+        let swapped = RayDisplacement { axes: [2, 0], ..field };
+        let bound = displacement_bound_zyx(&swapped);
+        assert_eq!((bound.z(), bound.y(), bound.x()), (4.0, 0.0, 1.0));
+    }
 
     #[test]
     fn scalar_placement_maps_palace_zyx_as_a_proper_rigid_transform() {
