@@ -11,7 +11,7 @@ use std::{
 };
 
 pub use palace_core::gpu::ProjectedAnnotationPrimitive;
-pub use palace_core::operators::raycaster::{RayDisplacement, RenderMode, Shading};
+pub use palace_core::operators::raycaster::{RayDisplacement, RayDisplacementLevel, RenderMode, Shading, MAX_DISPLACEMENT_LEVELS};
 pub use palace_core::transfunc::TransFuncOperator;
 use palace_core::{
     array::{ImageMetaData, VolumeMetaData},
@@ -321,17 +321,16 @@ static DISPLACEMENTS: std::sync::Mutex<
 pub fn register_scalar_displacement(field: RayDisplacement) -> ScalarDisplacementKey {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    field.axes.hash(&mut hasher);
-    field.shape.hash(&mut hasher);
-    for value in field
-        .origin
-        .iter()
-        .chain(&field.spacing)
-        .chain(&field.physical_offset_xyz)
-        .chain(std::iter::once(&field.unit_scale))
-        .chain(field.coefficients.iter())
-    {
+    for value in field.physical_offset_xyz.iter().chain(std::iter::once(&field.unit_scale)) {
         value.to_bits().hash(&mut hasher);
+    }
+    field.levels.len().hash(&mut hasher);
+    for level in &field.levels {
+        level.axes.hash(&mut hasher);
+        level.counts.hash(&mut hasher);
+        for value in level.origin.iter().chain(&level.spacing).chain(level.coefficients.iter()) {
+            value.to_bits().hash(&mut hasher);
+        }
     }
     let key = ScalarDisplacementKey(hasher.finish());
     let mut registry = DISPLACEMENTS.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -349,18 +348,20 @@ pub fn register_scalar_displacement(field: RayDisplacement) -> ScalarDisplacemen
 
 /// Per-axis bound on `|D|` in source physical units, in Palace's z, y, x vector order. The cubic
 /// B-spline weights are non-negative and sum to at most one (coefficients outside the grid are
-/// zero), so `|D_axis| <= unit_scale * max_k |c_axis,k|` everywhere.
+/// zero), so `|D_axis| <= unit_scale * sum_levels max_k |c_axis,k|` everywhere.
 fn displacement_bound_zyx(field: &RayDisplacement) -> Vector<D3, f32> {
     let mut bound = [0.0_f32; 3];
-    for (component, axis) in field.axes.iter().enumerate() {
-        let max = field
-            .coefficients
-            .iter()
-            .skip(component)
-            .step_by(2)
-            .fold(0.0_f32, |acc, value| acc.max(value.abs()));
-        // `axes` are x = 0, y = 1, z = 2; `Vector<D3>` stores z, y, x.
-        bound[2 - (*axis as usize).min(2)] = max * field.unit_scale.abs();
+    for level in &field.levels {
+        for (component, axis) in level.axes.iter().enumerate() {
+            let max = level
+                .coefficients
+                .iter()
+                .skip(component)
+                .step_by(3)
+                .fold(0.0_f32, |acc, value| acc.max(value.abs()));
+            // `axes` are x = 0, y = 1, z = 2; `Vector<D3>` stores z, y, x.
+            bound[2 - (*axis as usize).min(2)] += max * field.unit_scale.abs();
+        }
     }
     Vector::<D3, f32>::from(bound)
 }
@@ -2844,21 +2845,34 @@ mod tests {
 
     #[test]
     fn displacement_bound_is_per_axis_max_coefficient_in_zyx_order() {
-        let field = RayDisplacement {
-            axes: [0, 1],
-            origin: [0.0, 0.0],
-            spacing: [1.0, 1.0],
-            shape: [2, 1],
-            physical_offset_xyz: [0.0; 3],
-            unit_scale: 0.5,
-            // [d_x, d_y] per knot.
-            coefficients: std::sync::Arc::from(vec![3.0_f32, -1.0, -8.0, 2.0]),
+        let level = RayDisplacementLevel {
+            axes: vec![0, 1],
+            origin: vec![0.0, 0.0],
+            spacing: vec![1.0, 1.0],
+            counts: [2, 1, 1],
+            // [d_x, d_y, 0] per knot.
+            coefficients: std::sync::Arc::from(vec![3.0_f32, -1.0, 0.0, -8.0, 2.0, 0.0]),
         };
+        let field = RayDisplacement { physical_offset_xyz: [0.0; 3], unit_scale: 0.5, levels: vec![level.clone()] };
         let bound = displacement_bound_zyx(&field);
         assert_eq!((bound.z(), bound.y(), bound.x()), (0.0, 1.0, 4.0));
-        let swapped = RayDisplacement { axes: [2, 0], ..field };
+        let swapped = RayDisplacement {
+            levels: vec![RayDisplacementLevel { axes: vec![2, 0], ..level.clone() }],
+            ..field.clone()
+        };
         let bound = displacement_bound_zyx(&swapped);
         assert_eq!((bound.z(), bound.y(), bound.x()), (4.0, 0.0, 1.0));
+        // Three axes and two summed levels: the bound adds up per axis.
+        let deep = RayDisplacementLevel {
+            axes: vec![0, 1, 2],
+            origin: vec![0.0; 3],
+            spacing: vec![1.0; 3],
+            counts: [1, 1, 2],
+            coefficients: std::sync::Arc::from(vec![1.0_f32, 0.0, -6.0, 0.0, 2.0, 1.0]),
+        };
+        let both = RayDisplacement { physical_offset_xyz: [0.0; 3], unit_scale: 1.0, levels: vec![deep.clone(), deep] };
+        let bound = displacement_bound_zyx(&both);
+        assert_eq!((bound.z(), bound.y(), bound.x()), (12.0, 4.0, 2.0));
     }
 
     #[test]

@@ -824,86 +824,123 @@ pub fn raycast_multi<E: ElementType>(
     )
 }
 
-/// Uniform cubic B-spline displacement of one source, applied in the raycaster as a pull-back:
-/// the source is sampled at `p + D(p)` where `p` is the source-physical sample position.
-/// `D` is evaluated in a field frame offset from source-physical coordinates by
-/// `physical_offset_xyz`, along `axes` (0 = x, 1 = y, 2 = z), constant along the third axis,
-/// and multiplied by `unit_scale` to convert field units into source-physical units. Control
-/// points outside the grid are zero.
+/// Uniform cubic B-spline displacement of one placed source (pull-back): the source is sampled
+/// at `p + unit_scale * sum_levels D_l(p + physical_offset_xyz)`. Levels are summed grids over
+/// the same two or three axes (the first is the base grid).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RayDisplacement {
-    pub axes: [u32; 2],
-    pub origin: [f32; 2],
-    pub spacing: [f32; 2],
-    /// `[nx, ny]`.
-    pub shape: [u32; 2],
     pub physical_offset_xyz: [f32; 3],
     pub unit_scale: f32,
-    /// Row-major `(ny, nx)` interleaved `[d_a, d_b]`.
+    pub levels: Vec<RayDisplacementLevel>,
+}
+
+/// One control grid of a [`RayDisplacement`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RayDisplacementLevel {
+    /// Field axes as x = 0, y = 1, z = 2; two or three entries.
+    pub axes: Vec<u32>,
+    /// Physical position of knot 0 and knot spacing, one entry per field axis.
+    pub origin: Vec<f32>,
+    pub spacing: Vec<f32>,
+    /// Knot counts `[n_first, n_second, n_third]` (`n_third` = 1 for two axes).
+    pub counts: [u32; 3],
+    /// Row-major `(n_third, n_second, n_first)`, three interleaved components per knot (the third
+    /// 0 for two axes).
     pub coefficients: std::sync::Arc<[f32]>,
 }
 
+/// Largest number of summed grids per displacement.
+pub const MAX_DISPLACEMENT_LEVELS: usize = 4;
+
 impl Identify for RayDisplacement {
     fn id(&self) -> Id {
-        let mut words = Vec::with_capacity(12 + self.coefficients.len());
-        words.extend([
-            f32::from_bits(self.axes[0]),
-            f32::from_bits(self.axes[1]),
-            self.origin[0],
-            self.origin[1],
-            self.spacing[0],
-            self.spacing[1],
-            f32::from_bits(self.shape[0]),
-            f32::from_bits(self.shape[1]),
+        let mut words: Vec<f32> = vec![
             self.physical_offset_xyz[0],
             self.physical_offset_xyz[1],
             self.physical_offset_xyz[2],
             self.unit_scale,
-        ]);
-        words.extend_from_slice(&self.coefficients);
+            f32::from_bits(self.levels.len() as u32),
+        ];
+        for level in &self.levels {
+            words.push(f32::from_bits(level.axes.len() as u32));
+            words.extend(level.axes.iter().map(|axis| f32::from_bits(*axis)));
+            words.extend(level.counts.iter().map(|count| f32::from_bits(*count)));
+            words.extend_from_slice(&level.origin);
+            words.extend_from_slice(&level.spacing);
+            words.extend_from_slice(&level.coefficients);
+        }
         Id::from_data(bytemuck::cast_slice(&words))
+    }
+}
+
+impl RayDisplacementLevel {
+    fn valid(&self, axes: &[u32]) -> bool {
+        let dims = self.axes.len();
+        (2..=3).contains(&dims)
+            && self.axes == axes
+            && self.axes.iter().all(|axis| *axis < 3)
+            && (0..dims).all(|a| !self.axes[a + 1..].contains(&self.axes[a]))
+            && self.origin.len() == dims
+            && self.spacing.len() == dims
+            && self.counts.iter().all(|value| *value > 0)
+            && (dims == 3 || self.counts[2] == 1)
+            && self.coefficients.len() == 3 * self.counts.iter().map(|n| *n as usize).product::<usize>()
+            && self.origin.iter().chain(self.coefficients.iter()).all(|value| value.is_finite())
+            && self.spacing.iter().all(|value| value.is_finite() && *value > 0.0)
     }
 }
 
 impl RayDisplacement {
     fn valid(&self) -> bool {
-        self.axes.iter().all(|axis| *axis < 3)
-            && self.axes[0] != self.axes[1]
-            && self.shape.iter().all(|value| *value > 0)
-            && self.coefficients.len() == 2 * self.shape[0] as usize * self.shape[1] as usize
+        let Some(first) = self.levels.first() else {
+            return false;
+        };
+        self.levels.len() <= MAX_DISPLACEMENT_LEVELS
+            && self.levels.iter().all(|level| level.valid(&first.axes))
             && self
-                .origin
+                .physical_offset_xyz
                 .iter()
-                .chain(&self.physical_offset_xyz)
                 .chain(std::iter::once(&self.unit_scale))
-                .chain(self.coefficients.iter())
                 .all(|value| value.is_finite())
-            && self.spacing.iter().all(|value| value.is_finite() && *value > 0.0)
     }
 
+    fn coefficient_count(&self) -> usize {
+        self.levels.iter().map(|level| level.coefficients.len()).sum()
+    }
+
+    /// Storage-buffer words. Per channel a 16-float header: level count, offset x, y, z (added
+    /// to the source-physical point to obtain the field frame), unit_scale (field units to source
+    /// physical units), level table offset. Per level a 16-float record: dims, axis 0, 1, 2,
+    /// n 0, 1, 2, origin 0, 1, 2, inverse spacing 0, 1, 2, coefficient offset. Coefficients:
+    /// row-major (n2, n1, n0), three interleaved components per knot.
     fn encode(displacements: &[Option<RayDisplacement>], channels: usize) -> Vec<f32> {
         let mut words = vec![0.0f32; 16 * channels];
         for (channel, displacement) in displacements.iter().enumerate().take(channels) {
             let Some(displacement) = displacement else {
                 continue;
             };
-            let offset = words.len();
             let h = channel * 16;
-            words[h] = 1.0;
-            words[h + 1] = displacement.axes[0] as f32;
-            words[h + 2] = displacement.axes[1] as f32;
-            words[h + 3] = displacement.shape[0] as f32;
-            words[h + 4] = displacement.shape[1] as f32;
-            words[h + 5] = displacement.origin[0];
-            words[h + 6] = displacement.origin[1];
-            words[h + 7] = 1.0 / displacement.spacing[0];
-            words[h + 8] = 1.0 / displacement.spacing[1];
-            words[h + 9] = displacement.physical_offset_xyz[0];
-            words[h + 10] = displacement.physical_offset_xyz[1];
-            words[h + 11] = displacement.physical_offset_xyz[2];
-            words[h + 12] = displacement.unit_scale;
-            words[h + 13] = offset as f32;
-            words.extend_from_slice(&displacement.coefficients);
+            let table = words.len();
+            words[h] = displacement.levels.len() as f32;
+            words[h + 1] = displacement.physical_offset_xyz[0];
+            words[h + 2] = displacement.physical_offset_xyz[1];
+            words[h + 3] = displacement.physical_offset_xyz[2];
+            words[h + 4] = displacement.unit_scale;
+            words[h + 5] = table as f32;
+            words.resize(table + 16 * displacement.levels.len(), 0.0);
+            for (index, level) in displacement.levels.iter().enumerate() {
+                let r = table + 16 * index;
+                let offset = words.len();
+                words[r] = level.axes.len() as f32;
+                for d in 0..3 {
+                    words[r + 1 + d] = level.axes.get(d).copied().unwrap_or(0) as f32;
+                    words[r + 4 + d] = level.counts[d] as f32;
+                    words[r + 7 + d] = level.origin.get(d).copied().unwrap_or(0.0);
+                    words[r + 10 + d] = level.spacing.get(d).map_or(0.0, |spacing| 1.0 / spacing);
+                }
+                words[r + 13] = offset as f32;
+                words.extend_from_slice(&level.coefficients);
+            }
         }
         words
     }
@@ -927,7 +964,7 @@ pub fn raycast_multi_placed_displaced<E: ElementType>(
         || displacements
             .iter()
             .flatten()
-            .map(|displacement| displacement.coefficients.len())
+            .map(RayDisplacement::coefficient_count)
             .sum::<usize>()
             > (1 << 22)
     {

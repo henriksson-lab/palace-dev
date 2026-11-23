@@ -95,11 +95,12 @@ layout(std430, binding = 7) buffer PreviousScalarBuffer {
 #endif
 
 #ifdef DISPLACEMENT_BINDING
-// Per-channel uniform cubic B-spline displacement (pull-back). Header: 16 floats per channel:
-// enabled, axis_a, axis_b, nx, ny, origin_a, origin_b, inv_spacing_a, inv_spacing_b,
-// offset_x, offset_y, offset_z (added to the source-physical point to obtain the field frame),
-// unit_scale (field units -> source physical units), coefficient offset, 0, 0.
-// Coefficients: row-major (ny, nx) interleaved [d_a, d_b].
+// Per-channel uniform cubic B-spline displacement (pull-back), summed over up to four grids
+// (levels) with two or three axes. Header: 16 floats per channel: level count, offset x, y, z
+// (added to the source-physical point to obtain the field frame), unit_scale (field units ->
+// source physical units), level table offset. Level record: 16 floats: dims, axis 0, 1, 2,
+// n 0, 1, 2, origin 0, 1, 2, inverse spacing 0, 1, 2, coefficient offset.
+// Coefficients: row-major (n2, n1, n0), three interleaved components per knot.
 layout(std430, binding = DISPLACEMENT_BINDING) buffer DisplacementBuffer {
     float values[];
 } displacement;
@@ -113,36 +114,59 @@ vec4 bspline_weights(float f) {
 
 vec3 displace_point(uint channel, vec3 p) {
     uint h = channel * 16u;
-    if(displacement.values[h] < 0.5) {
+    int levels = int(displacement.values[h]);
+    if(levels <= 0) {
         return p;
     }
-    int axis_a = int(displacement.values[h + 1u]);
-    int axis_b = int(displacement.values[h + 2u]);
-    int nx = int(displacement.values[h + 3u]);
-    int ny = int(displacement.values[h + 4u]);
-    vec3 q = p + vec3(displacement.values[h + 9u], displacement.values[h + 10u],
-                      displacement.values[h + 11u]);
-    vec2 t = (vec2(q[axis_a], q[axis_b]) - vec2(displacement.values[h + 5u], displacement.values[h + 6u]))
-        * vec2(displacement.values[h + 7u], displacement.values[h + 8u]);
-    vec2 b = floor(t);
-    vec4 wx = bspline_weights(t.x - b.x);
-    vec4 wy = bspline_weights(t.y - b.y);
-    ivec2 base = ivec2(b) - 1;
-    uint coefficients = uint(displacement.values[h + 13u]);
-    vec2 d = vec2(0.0);
-    for(int a = 0; a < 4; ++a) {
-        int i = base.y + a;
-        if(i < 0 || i >= ny) continue;
-        for(int c = 0; c < 4; ++c) {
-            int j = base.x + c;
-            if(j < 0 || j >= nx) continue;
-            uint at = coefficients + 2u * uint(i * nx + j);
-            d += wy[a] * wx[c] * vec2(displacement.values[at], displacement.values[at + 1u]);
+    vec3 q = p + vec3(displacement.values[h + 1u], displacement.values[h + 2u],
+                      displacement.values[h + 3u]);
+    uint table = uint(displacement.values[h + 5u]);
+    int dims = int(displacement.values[table]);
+    ivec3 axes = ivec3(int(displacement.values[table + 1u]), int(displacement.values[table + 2u]),
+                       int(displacement.values[table + 3u]));
+    vec3 d = vec3(0.0);
+    for(int level = 0; level < 4; ++level) {
+        if(level >= levels) break;
+        uint r = table + 16u * uint(level);
+        ivec3 n = ivec3(int(displacement.values[r + 4u]), int(displacement.values[r + 5u]),
+                        int(displacement.values[r + 6u]));
+        vec3 t = vec3(0.0);
+        t.x = (q[axes.x] - displacement.values[r + 7u]) * displacement.values[r + 10u];
+        t.y = (q[axes.y] - displacement.values[r + 8u]) * displacement.values[r + 11u];
+        if(dims == 3) {
+            t.z = (q[axes.z] - displacement.values[r + 9u]) * displacement.values[r + 12u];
+        }
+        vec3 b = floor(t);
+        vec4 wx = bspline_weights(t.x - b.x);
+        vec4 wy = bspline_weights(t.y - b.y);
+        vec4 wz = dims == 3 ? bspline_weights(t.z - b.z) : vec4(1.0, 0.0, 0.0, 0.0);
+        ivec3 base = ivec3(b) - 1;
+        if(dims != 3) base.z = 0;
+        int z_taps = dims == 3 ? 4 : 1;
+        uint coefficients = uint(displacement.values[r + 13u]);
+        for(int e = 0; e < 4; ++e) {
+            if(e >= z_taps) break;
+            int k = base.z + e;
+            if(k < 0 || k >= n.z) continue;
+            for(int a = 0; a < 4; ++a) {
+                int i = base.y + a;
+                if(i < 0 || i >= n.y) continue;
+                for(int c = 0; c < 4; ++c) {
+                    int j = base.x + c;
+                    if(j < 0 || j >= n.x) continue;
+                    uint at = coefficients + 3u * uint((k * n.y + i) * n.x + j);
+                    d += wz[e] * wy[a] * wx[c] * vec3(displacement.values[at],
+                        displacement.values[at + 1u], displacement.values[at + 2u]);
+                }
+            }
         }
     }
-    d *= displacement.values[h + 12u];
-    p[axis_a] += d.x;
-    p[axis_b] += d.y;
+    d *= displacement.values[h + 4u];
+    p[axes.x] += d.x;
+    p[axes.y] += d.y;
+    if(dims == 3) {
+        p[axes.z] += d.z;
+    }
     return p;
 }
 #else
