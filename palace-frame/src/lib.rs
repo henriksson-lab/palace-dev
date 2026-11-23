@@ -1374,7 +1374,7 @@ impl CameraControls {
     /// of discovering them only after a non-cancellable Palace job has started.
     pub fn validate(self) -> Result<Self, FrameError> {
         const MAX_ORBIT_DELTA: i32 = 10_000;
-        const MIN_ZOOM: f32 = 0.25;
+        const MIN_ZOOM: f32 = 0.02;
         if !self.zoom.is_finite()
             || self.zoom < MIN_ZOOM
             || self
@@ -1439,7 +1439,7 @@ impl std::fmt::Display for FrameError {
             ),
             Self::InvalidCamera { orbit_delta, zoom } => write!(
                 formatter,
-                "camera controls must use a finite zoom of at least 0.25 and orbit deltas within ±10000, got orbit={orbit_delta:?}, zoom={zoom}"
+                "camera controls must use a finite zoom of at least 0.02 and orbit deltas within ±10000, got orbit={orbit_delta:?}, zoom={zoom}"
             ),
             Self::InvalidTransfer => write!(
                 formatter,
@@ -2565,7 +2565,15 @@ fn camera_for_volume(
     }
     // `move_inout` uses a delta where zero preserves distance. Convert the safer
     // multiplicative control into that representation.
-    camera.trackball.move_inout(10.0 * (1.0 - controls.zoom));
+    // Retain existing dolly semantics through0.25. Closer inspection narrows
+    // the lens instead of moving the eye into tissue/through triangle planes.
+    // Rays, projection and picking all derive from this same camera.
+    const MIN_DOLLY: f32 = 0.25;
+    camera.trackball.move_inout(10.0 * (1.0 - controls.zoom.max(MIN_DOLLY)));
+    if controls.zoom < MIN_DOLLY {
+        let tangent=(camera.fov.to_radians()*0.5).tan()*(controls.zoom/MIN_DOLLY);
+        camera.fov=(2.0*tangent.atan()).to_degrees();
+    }
     Ok(camera)
 }
 
@@ -3007,6 +3015,20 @@ mod tests {
             }
         }
         panic!("settled refinement failed to converge");
+    }
+
+    #[test]
+    fn close_zoom_keeps_eye_outside_and_scales_same_camera_lens() {
+        let metadata=volume_metadata_for_geometry([32,64,64]);
+        let controls=CameraControls {zoom:0.25,..Default::default()};
+        let old=camera_for_volume(metadata,Default::default(),controls).unwrap();
+        let close=camera_for_volume(metadata,Default::default(),CameraControls {zoom:0.05,..controls}).unwrap();
+        assert_eq!(old.trackball.eye,close.trackball.eye);
+        assert_eq!(old.trackball.center,close.trackball.center);
+        let ratio=(close.fov.to_radians()*0.5).tan()/(old.fov.to_radians()*0.5).tan();
+        assert!((ratio-0.2).abs()<1e-6);
+        assert!(CameraControls {zoom:0.02,..controls}.validate().is_ok());
+        assert!(CameraControls {zoom:0.019,..controls}.validate().is_err());
     }
 
     #[test]

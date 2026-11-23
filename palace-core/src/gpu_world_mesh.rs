@@ -19,8 +19,9 @@ pub struct IndexedWorldMeshPacket {
 }
 
 impl IndexedWorldMeshPacket {
-    pub const MAX_VERTICES: usize = 2_000_000;
-    pub const MAX_FACES: usize = 2_000_000;
+    /// Aggregate scene capacity; individual mesh assets keep their own smaller limits.
+    pub const MAX_VERTICES: usize = 16_000_000;
+    pub const MAX_FACES: usize = 16_000_000;
     pub const MAX_STYLES: usize = 4_096;
 
     pub fn new(
@@ -40,7 +41,7 @@ impl IndexedWorldMeshPacket {
             || faces.len() / MESH_FACE_WORDS > Self::MAX_FACES
             || styles.len() / MESH_STYLE_WORDS > Self::MAX_STYLES
         {
-            return Err("invalid or oversized indexed world mesh packet".into());
+            return Err(format!("invalid or oversized indexed world mesh packet: revision={geometry_revision}, vertices={} (limit {}), faces={} (limit {}), styles={} (limit {}), vertex_words={}, face_words={}, style_words={} ", vertices.len()/MESH_VERTEX_WORDS, Self::MAX_VERTICES, faces.len()/MESH_FACE_WORDS, Self::MAX_FACES, styles.len()/MESH_STYLE_WORDS, Self::MAX_STYLES, vertices.len(), faces.len(), styles.len()));
         }
         let vertex_count = vertices.len() / MESH_VERTEX_WORDS;
         let style_count = styles.len() / MESH_STYLE_WORDS;

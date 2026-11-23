@@ -114,7 +114,7 @@ impl WorldAnnotationStats {
             geometry_uploaded: uploaded,
         };
         if s.flags != 0 {
-            return Err(format!("world annotation GPU admission exceeded: flags={} (1=tile links, 2=tile pixel work, 4=near-plane triangle, 8=nonfinite projection); processed={}/{}",s.flags,s.processed,expected));
+            return Err(format!("world annotation GPU admission exceeded: flags={} (1=tile links, 2=tile pixel work, 4=near-plane triangle, 8=nonfinite projection); processed={}/{}; tile_pixel_work_counter={}; tile_links={}; visible={}",s.flags,s.processed,expected,s.tile_pixel_work,s.tile_links,s.visible));
         }
         if s.processed != expected {
             return Err("incomplete world annotation GPU dispatch".into());
@@ -130,6 +130,8 @@ mod tests {
         assert!(WorldAnnotationPacket::new(1, Arc::from([0u32; 13])).is_err());
         assert!(WorldAnnotationPacket::new(0, Arc::from([])).is_err());
         assert!(WorldAnnotationStats::checked(&[8, 1, 5, 5, 256], 5, false).is_err());
+        let failure=WorldAnnotationStats::checked(&[27,2,11,9,128_000_256],11,false).unwrap_err();
+        assert!(failure.contains("tile_pixel_work_counter=128000256") && failure.contains("tile_links=27") && failure.contains("visible=9"));
         assert!(WorldAnnotationStats::checked(&[8, 0, 4, 4, 256], 5, false).is_err());
         assert!(
             WorldAnnotationStats::checked(&[8, 0, 5, 5, 256], 5, true)

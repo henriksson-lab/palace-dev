@@ -1,5 +1,5 @@
 //! Scalable camera-independent annotations over a GPU-resident paired scene output.
-//! All primitives share one nearest-fragment resolve. Tile overflow is explicit;
+//! Nearest surface and vector fragments are alpha-composited in physical depth order. Tile overflow is explicit;
 //! no primitives are silently omitted and no all-primitives-per-pixel fallback runs.
 use super::*;
 use palace_core::gpu::world_annotation::{
@@ -8,10 +8,13 @@ use palace_core::gpu::world_annotation::{
 use palace_core::gpu::world_mesh::IndexedWorldMeshPacket;
 use std::sync::MutexGuard;
 const TILE_EDGE: u32 = 16;
-const MAX_TILE_LINKS: u32 = 2_000_000;
-const MAX_TILE_PIXEL_WORK: u32 = 128_000_000;
+const MAX_TILE_LINKS: u32 = 16_000_000;
+// Bounded compute-work admission, not a buffer allocation. Real40um tissue meshes
+// need more than128M bbox/pixel tests in valid close-up views. Preserve rejection
+// above512M and explicit completion counters; no geometry is silently dropped.
+const MAX_TILE_PIXEL_WORK: u32 = 512_000_000;
 const SOURCE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MESH_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MESH_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 const SHADER: &str = include_str!("world_annotations.wgsl");
 struct Geometry {
     id: u64,
@@ -49,7 +52,11 @@ pub struct WorldAnnotationPass<'a> {
 }
 impl WorldAnnotationPass<'_> {
     pub fn check(&self, status: &[u32]) -> Result<WorldAnnotationStats, String> {
-        WorldAnnotationStats::checked(status, self.expected_primitives, self.geometry_uploaded)
+        let stats=WorldAnnotationStats::checked(status, self.expected_primitives, self.geometry_uploaded)?;
+        if stats.tile_pixel_work >= 128_000_000 {
+            eprintln!("world annotation high_work tile_pixel_work={} limit={} links={} visible={} processed={} uploaded={}",stats.tile_pixel_work,MAX_TILE_PIXEL_WORK,stats.tile_links,stats.visible,stats.processed,stats.geometry_uploaded);
+        }
+        Ok(stats)
     }
 }
 impl WorldAnnotationRenderer {
@@ -365,15 +372,15 @@ impl WorldAnnotationRenderer {
         let depth_keys = state.scratch.buffer_for(
             device,
             "world-depth-keys",
-            "world annotation nearest depths",
-            pixels * 4,
+            "world annotation surface/vector depths",
+            pixels * 8,
             storage,
         );
         let winners = state.scratch.buffer_for(
             device,
             "world-winners",
-            "world annotation nearest primitive",
-            pixels * 4,
+            "world annotation surface/vector winners",
+            pixels * 8,
             storage,
         );
         let indirect = state.scratch.buffer_for(
@@ -431,7 +438,8 @@ impl WorldAnnotationRenderer {
             params.extend(axis.map(f32::to_bits));
             params.push(0);
         }
-        params.extend([max_work, annotation_count, mesh_count, 0]);
+        let projection_groups_x = count.max(1).div_ceil(64).min(256);
+        params.extend([max_work, annotation_count, mesh_count, projection_groups_x * 64]);
         params.extend([
             mesh.map_or(0, |packet| packet.vertices().len() as u32),
             mesh.map_or(0, |packet| {
@@ -459,7 +467,7 @@ impl WorldAnnotationRenderer {
         });
         for (index, dispatch) in [
             [width.div_ceil(8), height.div_ceil(8), 1],
-            [count.max(1).div_ceil(64), 1, 1],
+            [projection_groups_x, count.max(1).div_ceil(projection_groups_x * 64), 1],
         ]
         .into_iter()
         .enumerate()
@@ -671,7 +679,7 @@ mod tests {
     fn device() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        println!("WORLD_GRAPH_ADAPTER {:?}", adapter.get_info());
+        println!("WORLD_GRAPH_ADAPTER {:?} limits={:?}", adapter.get_info(), adapter.limits());
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
@@ -697,6 +705,75 @@ mod tests {
     fn frame(depth: f32) -> PortableFrameAttachments {
         PortableFrameAttachments::new(64, 64, vec![0; 64 * 64 * 4], vec![depth; 64 * 64]).unwrap()
     }
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn transparent_mesh_transmits_depth_aware_vectors_and_opaque_mesh_occludes() {
+        let (d, q) = device();
+        let renderer = WorldAnnotationRenderer::new(&d);
+        let vertices = [[-5f32, -5., 10.], [5., -5., 10.], [0., 5., 10.]]
+            .into_iter()
+            .flat_map(|v| v.into_iter().chain([0., 0., -1.]).map(f32::to_bits))
+            .collect::<Vec<_>>();
+        let mesh = IndexedWorldMeshPacket::new(
+            880,
+            vertices.into(),
+            [0, 1, 2, 0].into(),
+            [0x80000001, 0x0000ff00, MESH_STYLE_TWO_SIDED, 0].into(),
+        )
+        .unwrap();
+        let behind = WorldAnnotationPacket::new(
+            881,
+            record(1, 0x00ff0000, [0., 0., 12.], [0.; 3], [0.; 3]).into(),
+        )
+        .unwrap();
+        let sample = |m: &IndexedWorldMeshPacket, p: &WorldAnnotationPacket, depth: f32| {
+            let (out, _) = renderer
+                .composite_reference_with_mesh(&d, &q, &frame(depth), p, m, camera())
+                .unwrap();
+            assert_eq!(
+                out.first_opacity_distance,
+                frame(depth).first_opacity_distance
+            );
+            out.rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4].to_vec()
+        };
+        assert_eq!(sample(&mesh, &behind, 20.), [0, 255, 0, 255]);
+        let translucent = mesh
+            .with_styles([0x80000001, 0x8000ff00, MESH_STYLE_TWO_SIDED, 0].into())
+            .unwrap();
+        let pixel = sample(&translucent, &behind, 20.);
+        assert!(
+            (pixel[0] as i32 - 128).abs() <= 1
+                && (pixel[1] as i32 - 127).abs() <= 1
+                && pixel[2] == 0
+                && pixel[3] == 255,
+            "{pixel:?}"
+        );
+        let hidden = mesh
+            .with_styles([0x80000001, 0xff00ff00, MESH_STYLE_TWO_SIDED, 0].into())
+            .unwrap();
+        assert_eq!(sample(&hidden, &behind, 20.), [255, 0, 0, 255]);
+        let front = WorldAnnotationPacket::new(
+            882,
+            record(1, 0x00ff0000, [0., 0., 8.], [0.; 3], [0.; 3]).into(),
+        )
+        .unwrap();
+        assert_eq!(sample(&mesh, &front, 20.), [255, 0, 0, 255]);
+        let on_top = WorldAnnotationPacket::new(
+            883,
+            record(
+                1 | SHOW_THROUGH_VOLUME,
+                0x00ff0000,
+                [0., 0., 12.],
+                [0.; 3],
+                [0.; 3],
+            )
+            .into(),
+        )
+        .unwrap();
+        assert_eq!(sample(&mesh, &on_top, 20.), [255, 0, 0, 255]);
+        assert_eq!(sample(&translucent, &behind, 9.), [0, 0, 0, 0]);
+    }
+
     #[test]
     #[ignore = "requires a local WGPU adapter"]
     fn indexed_mesh_over_ten_thousand_faces_is_retained_shaded_and_depth_tested() {
@@ -962,6 +1039,30 @@ mod tests {
             .iter()
             .zip(&expected.rgba)
             .all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
+    #[test]
+    #[ignore = "requires a local WGPU adapter"]
+    fn subpixel_triangles_pay_for_their_pixel_bounds_not_a_full_tile() {
+        let (d, q) = device();
+        let renderer = WorldAnnotationRenderer::new(&d);
+        // These coincident tiny triangles each cover one pixel. Tile-edge
+        // padding formerly charged 256 pixels even for each two-pixel bound.
+        let triangle = record(3, 0x0000ff00, [0.10625, -0.20625, 10.],
+            [0.20625, -0.20625, 10.], [0.15625, -0.10625, 10.]);
+        let words = (0..1000).flat_map(|_| triangle.iter().copied()).collect::<Vec<_>>();
+        let packet = WorldAnnotationPacket::new(901, words.into()).unwrap();
+        let (actual, stats) = renderer.composite_reference_with_limits(
+            &d, &q, &frame(f32::INFINITY), &packet, camera(), false,
+            10_000, 10_000,
+        ).unwrap();
+        assert_eq!(stats.processed, 1000);
+        assert!(stats.tile_pixel_work <= 10_000);
+        assert!(actual.rgba.chunks_exact(4).any(|p| p[1] > 0));
+        let single = WorldAnnotationPacket::new(902, triangle.into()).unwrap();
+        let (expected, _) = renderer.composite_reference_frame(
+            &d, &q, &frame(f32::INFINITY), &single, camera(),
+        ).unwrap();
+        assert_eq!(actual.rgba, expected.rgba);
     }
     #[test]
     #[ignore = "requires a local WGPU adapter"]
