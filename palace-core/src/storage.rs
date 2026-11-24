@@ -280,3 +280,33 @@ mod test {
         assert!(DataLongevity::Unstable < DataLongevity::Stable);
     }
 }
+
+thread_local! {
+    static ABANDONING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (typically dropping a runtime after it returned an error, e.g. because its live set
+/// did not fit the cache budget) with uninitialized write handles tolerated: in-flight tasks of
+/// an abandoned runtime legitimately hold handles that will never be written. Outside this
+/// scope an uninitialized handle is still a programming error and panics.
+pub fn abandoning<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ABANDONING.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(ABANDONING.with(|flag| flag.replace(true)));
+    f()
+}
+
+pub(crate) fn uninitialized_write_dropped() {
+    if std::thread::panicking() {
+        // Avoid additional panics (-> aborts) while already panicking (unwinding).
+        return;
+    }
+    if ABANDONING.with(|flag| flag.get()) {
+        return;
+    }
+    panic!("The WriteHandle was not marked initialized!");
+}

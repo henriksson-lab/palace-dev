@@ -476,7 +476,13 @@ impl RunTime {
             );
         }
 
-        drop(executor);
+        if res.is_err() {
+            // A failed resolve (for example a stalled live set) leaves tasks holding write
+            // handles that will never be initialized; they are abandoned, not a logic error.
+            crate::storage::abandoning(move || drop(executor));
+        } else {
+            drop(executor);
+        }
         self.transfer_stats.cpu_to_gpu_copies = self
             .transfer_stats
             .cpu_to_gpu_copies

@@ -260,10 +260,7 @@ pub struct WriteHandle<'a> {
 pub struct DropError;
 impl Drop for DropError {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            // Avoid additional panics (-> aborts) while already panicking (unwinding)
-            panic!("The WriteHandle was not marked initialized!");
-        }
+        crate::storage::uninitialized_write_dropped();
     }
 }
 

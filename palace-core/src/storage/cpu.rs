@@ -233,10 +233,7 @@ impl<'a, Allocator> DropError<'a, Allocator> {
 }
 impl<Allocator> Drop for DropError<'_, Allocator> {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            // Avoid additional panics (-> aborts) while already panicking (unwinding)
-            panic!("The WriteHandle was not marked initialized!");
-        }
+        crate::storage::uninitialized_write_dropped();
     }
 }
 pub struct DropMarkInitialized<'a, Allocator> {
