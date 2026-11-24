@@ -806,7 +806,7 @@ pub fn raycast_two<E: ElementType>(
     raycast_multi(inputs.into(), entry_exit_points, transfers.into(), config)
 }
 
-/// March up to four co-registered scalar channels in one ordered progressive Palace pass.
+/// March up to [`MAX_RAYCAST_CHANNELS`] co-registered scalar channels in one ordered progressive Palace pass.
 pub fn raycast_multi<E: ElementType>(
     inputs: Vec<LODVolumeOperator<E>>,
     entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
@@ -981,7 +981,7 @@ pub fn raycast_multi_placed_displaced<E: ElementType>(
     )
 }
 
-/// March up to four scalar volumes in one ray coordinate frame.
+/// March up to [`MAX_RAYCAST_CHANNELS`] scalar volumes in one ray coordinate frame.
 ///
 /// `source_from_ray` maps the entry/exit box's physical coordinates into each source's physical
 /// coordinates. Unlike blending completed images, sampling every source at the same ray distance
@@ -1009,6 +1009,10 @@ pub fn raycast_multi_placed<E: ElementType>(
     )
 }
 
+/// Most channels (sources) one raycast composes. Per-channel transfer functions are reached by
+/// device address, so this bounds per-ray state (sample arrays, previous scalars), not bindings.
+pub const MAX_RAYCAST_CHANNELS: usize = 32;
+
 fn raycast_multi_placed_with<E: ElementType>(
     inputs: Vec<LODVolumeOperator<E>>,
     entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
@@ -1018,11 +1022,11 @@ fn raycast_multi_placed_with<E: ElementType>(
     config: RaycasterConfig,
     displacements: Vec<Option<RayDisplacement>>,
 ) -> Result<FrameOperator, Error> {
-    if inputs.is_empty() || inputs.len() > 4 || inputs.len() != transfers.len() {
-        return Err(
-            "Palace multi-channel raycasting requires one to four matched sources and transfers"
-                .into(),
-        );
+    if inputs.is_empty() || inputs.len() > MAX_RAYCAST_CHANNELS || inputs.len() != transfers.len() {
+        return Err(format!(
+            "Palace multi-channel raycasting requires one to {MAX_RAYCAST_CHANNELS} matched sources and transfers"
+        )
+        .into());
     }
     let legacy_box = ray_box_extent.iter().all(|value| *value == 0.0);
     if source_from_ray.len() != inputs.len()
@@ -1100,24 +1104,23 @@ fn raycast_impl<E: ElementType>(
         out_mem_dim: Vector<D2, u32>,
         lod_coarseness: f32,
         oversampling_factor: f32,
-        tf_min: f32,
-        tf_max: f32,
-        tf_len: u32,
-        tf_min_1: f32,
-        tf_max_1: f32,
-        tf_len_1: u32,
-        tf_min_2: f32,
-        tf_max_2: f32,
-        tf_len_2: u32,
-        tf_min_3: f32,
-        tf_max_3: f32,
-        tf_len_3: u32,
         reset_state: u32,
         isosurface_value: f32,
         isosurface_opacity: f32,
         num_levels: u32,
         ray_box_extent: Vector<D3, f32>,
         ray_box_extent_padding: u32,
+    }
+
+    /// Matches `ChannelTF` in raycaster.glsl (scalar layout).
+    #[repr(C)]
+    #[derive(bytemuck::Pod, bytemuck::Zeroable, Copy, Clone)]
+    struct ChannelTf {
+        table: BufferAddress,
+        tf_min: f32,
+        tf_max: f32,
+        tf_len: u32,
+        _padding: u32,
     }
 
     #[repr(C)]
@@ -1389,7 +1392,7 @@ fn raycast_impl<E: ElementType>(
                             // buffers, one transfer table per channel, previous scalars, then
                             // the optional displacement table.
                             let s = if has_displacement {
-                                s.define("DISPLACEMENT_BINDING", 7 + num_channels)
+                                s.define("DISPLACEMENT_BINDING", 8)
                             } else {
                                 s
                             };
@@ -1477,8 +1480,18 @@ fn raycast_impl<E: ElementType>(
 
                     let chunk_size = out_info.mem_dimensions.raw();
                     let tf_data = transfers.iter().map(|tf| tf.data()).collect::<Vec<_>>();
-                    let transfer_data =
-                        |index: usize| tf_data.get(index).copied().unwrap_or_else(|| tf_data[0]);
+                    // One record per channel: the table's device address and its range.
+                    let channel_tf = tf_data_gpu
+                        .iter()
+                        .zip(&tf_data)
+                        .map(|(table, data)| ChannelTf {
+                            table: buffer_address(device, table.buffer),
+                            tf_min: data.min,
+                            tf_max: data.max,
+                            tf_len: data.len,
+                            _padding: 0,
+                        })
+                        .collect::<Vec<_>>();
 
                     let mut lods = Vec::new();
                     let mut lod_data = Vec::new();
@@ -1590,6 +1603,30 @@ fn raycast_impl<E: ElementType>(
                             lod_data_gpu.buffer,
                         )
                         .await
+                    };
+                    let channel_tf_gpu = {
+                        let layout = Layout::array::<ChannelTf>(channel_tf.len()).unwrap();
+                        let buffer = TempRessource::new(
+                            device,
+                            ctx.submit(
+                                device
+                                    .storage
+                                    .request_allocate_raw(device, layout, flags, location),
+                            )
+                            .await,
+                        );
+                        let bytes: &[u8] = bytemuck::cast_slice(channel_tf.as_slice());
+                        unsafe {
+                            crate::vulkan::memory::copy_to_gpu(
+                                *ctx,
+                                device,
+                                bytes.as_ptr().cast(),
+                                layout,
+                                buffer.buffer,
+                            )
+                            .await
+                        };
+                        buffer
                     };
                     let displacement_gpu = if has_displacement {
                         let words = RayDisplacement::encode(displacements, **num_channels);
@@ -1726,9 +1763,7 @@ fn raycast_impl<E: ElementType>(
                                 &state_img,
                                 &state_depth,
                             ];
-                            for transfer in &tf_data_gpu {
-                                descriptors.push(transfer);
-                            }
+                            descriptors.push(&*channel_tf_gpu);
                             descriptors.push(&state_previous);
                             if let Some(buffer) = displacement_gpu.as_ref() {
                                 descriptors.push(&**buffer);
@@ -1738,18 +1773,6 @@ fn raycast_impl<E: ElementType>(
                             let consts = PushConstants {
                                 request_table: request_table_addr,
                                 use_table: use_table_addr,
-                                tf_min: transfer_data(0).min,
-                                tf_max: transfer_data(0).max,
-                                tf_len: transfer_data(0).len,
-                                tf_min_1: transfer_data(1).min,
-                                tf_max_1: transfer_data(1).max,
-                                tf_len_1: transfer_data(1).len,
-                                tf_min_2: transfer_data(2).min,
-                                tf_max_2: transfer_data(2).max,
-                                tf_len_2: transfer_data(2).len,
-                                tf_min_3: transfer_data(3).min,
-                                tf_max_3: transfer_data(3).max,
-                                tf_len_3: transfer_data(3).len,
                                 out_mem_dim: chunk_size.into(),
                                 oversampling_factor: config.oversampling_factor,
                                 lod_coarseness,
@@ -1852,18 +1875,6 @@ mod shader_tests {
             out_mem_dim: Vector<D2, u32>,
             lod_coarseness: f32,
             oversampling_factor: f32,
-            tf_min: f32,
-            tf_max: f32,
-            tf_len: u32,
-            tf_min_1: f32,
-            tf_max_1: f32,
-            tf_len_1: u32,
-            tf_min_2: f32,
-            tf_max_2: f32,
-            tf_len_2: u32,
-            tf_min_3: f32,
-            tf_max_3: f32,
-            tf_len_3: u32,
             reset_state: u32,
             isosurface_value: f32,
             isosurface_opacity: f32,
@@ -1895,18 +1906,6 @@ mod shader_tests {
             out_mem_dim: Vector<D2, u32>,
             lod_coarseness: f32,
             oversampling_factor: f32,
-            tf_min: f32,
-            tf_max: f32,
-            tf_len: u32,
-            tf_min_1: f32,
-            tf_max_1: f32,
-            tf_len_1: u32,
-            tf_min_2: f32,
-            tf_max_2: f32,
-            tf_len_2: u32,
-            tf_min_3: f32,
-            tf_max_3: f32,
-            tf_len_3: u32,
             reset_state: u32,
             isosurface_value: f32,
             isosurface_opacity: f32,
@@ -1915,7 +1914,7 @@ mod shader_tests {
             ray_box_extent_padding: u32,
         }
 
-        for channels in 2..=4 {
+        for channels in [2, 3, 4, 8, 16, 32] {
             for (placed, coalesced) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 let shader = Shader::new(include_str!("raycaster.glsl"))

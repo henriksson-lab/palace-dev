@@ -54,45 +54,27 @@ layout(std430, binding = 5) buffer RayDistanceBuffer {
     float values[];
 } state_depth;
 
-layout(std430, binding = 6) buffer TFTableBuffer {
+// Transfer functions of every channel: each channel's table is referenced by device address,
+// so the channel count is not limited by descriptor bindings.
+layout(buffer_reference, std430) buffer TFTableRef {
     u8vec4 values[];
-} tf_table;
+};
 
-#if NUM_CHANNELS >= 2
-layout(std430, binding = 7) buffer TFTableBuffer1 {
-    u8vec4 values[];
-} tf_table_1;
-#endif
+struct ChannelTF {
+    TFTableRef table;
+    float tf_min;
+    float tf_max;
+    uint tf_len;
+    uint _padding;
+};
 
-#if NUM_CHANNELS >= 3
-layout(std430, binding = 8) buffer TFTableBuffer2 {
-    u8vec4 values[];
-} tf_table_2;
-#endif
+layout(scalar, binding = 6) buffer ChannelTFBuffer {
+    ChannelTF channels[];
+} channel_tf;
 
-#if NUM_CHANNELS >= 4
-layout(std430, binding = 9) buffer TFTableBuffer3 {
-    u8vec4 values[];
-} tf_table_3;
-#endif
-
-#if NUM_CHANNELS == 4
-layout(std430, binding = 10) buffer PreviousScalarBuffer {
-    float values[];
-} state_previous;
-#elif NUM_CHANNELS == 3
-layout(std430, binding = 9) buffer PreviousScalarBuffer {
-    float values[];
-} state_previous;
-#elif NUM_CHANNELS == 2
-layout(std430, binding = 8) buffer PreviousScalarBuffer {
-    float values[];
-} state_previous;
-#else
 layout(std430, binding = 7) buffer PreviousScalarBuffer {
     float values[];
 } state_previous;
-#endif
 
 #ifdef DISPLACEMENT_BINDING
 // Per-channel uniform cubic B-spline displacement (pull-back), summed over up to four grids
@@ -264,77 +246,15 @@ bool sample_ee(uvec2 pos, out EEPoint eep, LOD root_level) {
 
 #define T_DONE (intBitsToFloat(int(0xFFC00000u)))
 
-u8vec4 classify(float val) {
-    u8vec4 result;
-    apply_tf(tf_table.values, consts.tf_len, consts.tf_min, consts.tf_max, val, result);
-    return result;
-}
-
-#if NUM_CHANNELS >= 2
-u8vec4 classify_1(float val) {
-    u8vec4 result;
-    apply_tf(
-        tf_table_1.values,
-        consts.tf_len_1,
-        consts.tf_min_1,
-        consts.tf_max_1,
-        val,
-        result
-    );
-    return result;
-}
-#endif
-
-#if NUM_CHANNELS >= 3
-u8vec4 classify_2(float val) {
-    u8vec4 result;
-    apply_tf(
-        tf_table_2.values,
-        consts.tf_len_2,
-        consts.tf_min_2,
-        consts.tf_max_2,
-        val,
-        result
-    );
-    return result;
-}
-#endif
-
-#if NUM_CHANNELS >= 4
-u8vec4 classify_3(float val) {
-    u8vec4 result;
-    apply_tf(
-        tf_table_3.values,
-        consts.tf_len_3,
-        consts.tf_min_3,
-        consts.tf_max_3,
-        val,
-        result
-    );
-    return result;
-}
-#endif
-
 u8vec4 classify_channel(uint channel, float value) {
-    if(channel == 0u) {
-        return classify(value);
-    }
-#if NUM_CHANNELS >= 2
-    if(channel == 1u) {
-        return classify_1(value);
-    }
-#endif
-#if NUM_CHANNELS >= 3
-    if(channel == 2u) {
-        return classify_2(value);
-    }
-#endif
-#if NUM_CHANNELS >= 4
-    if(channel == 3u) {
-        return classify_3(value);
-    }
-#endif
-    return u8vec4(0);
+    ChannelTF tf = channel_tf.channels[channel];
+    u8vec4 result;
+    apply_tf(tf.table.values, tf.tf_len, tf.tf_min, tf.tf_max, value, result);
+    return result;
+}
+
+u8vec4 classify(float val) {
+    return classify_channel(0u, val);
 }
 
 #ifdef COMPOSITING_MOP

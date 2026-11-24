@@ -1036,7 +1036,8 @@ impl PersistentFrameRenderer {
         // A single source uses this placed-scene path only when it carries a displacement.
         let displaced_single =
             sources.len() == 1 && transfers.first().is_some_and(|t| t.displacement.is_some());
-        if !((2..=4).contains(&sources.len()) || displaced_single)
+        if !((2..=palace_core::operators::raycaster::MAX_RAYCAST_CHANNELS).contains(&sources.len())
+            || displaced_single)
             || sources.len() != transfers.len()
             || transfers
                 .iter()
