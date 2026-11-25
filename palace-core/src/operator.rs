@@ -580,37 +580,7 @@ impl<OutputType: ElementType> Operator<OutputType> {
         item: ChunkIndex,
         dst_info: DstBarrierInfo,
     ) -> Request<'req, 'inv, gpu::ReadHandle<'req>> {
-        let id = DataId::new(self.op_id(), item);
-
-        Request {
-            type_: RequestType::Data(DataRequest::new(
-                id,
-                VisibleDataLocation::GPU(gpu, dst_info),
-                self,
-                item,
-            )),
-            gen_poll: Box::new(move |ctx| {
-                let device = &ctx.device_contexts[&gpu];
-                let mut access = Some(device.storage.register_access(
-                    device,
-                    ctx.current_frame,
-                    id,
-                ));
-                Box::new(
-                    move || match device.storage.read(access.take().unwrap(), dst_info) {
-                        Ok(r) => {
-                            ctx.register_dependency_dataversion(r.version);
-                            Some(r)
-                        }
-                        Err(t) => {
-                            access = Some(t);
-                            None
-                        }
-                    },
-                )
-            }),
-            _marker: Default::default(),
-        }
+        request_gpu_opaque(self, gpu, item, dst_info)
     }
 
     #[must_use]
@@ -766,4 +736,47 @@ impl<OutputType: Clone> OpaqueOperator for Operator<OutputType> {
 pub fn cache<'op, OutputType>(input: Operator<OutputType>) -> Operator<OutputType> {
     input.properties.cache_results.set(true);
     input
+}
+
+/// Request one chunk of a type-erased operator on a GPU. This is [`Operator::request_gpu`] for
+/// callers that hold operators of several element types in one collection (for example a
+/// raycaster requesting data bricks and their f32 constant-brick tables in one feedback round).
+#[must_use]
+pub fn request_gpu_opaque<'req, 'inv: 'req>(
+    op: &'inv dyn OpaqueOperator,
+    gpu: DeviceId,
+    item: ChunkIndex,
+    dst_info: DstBarrierInfo,
+) -> Request<'req, 'inv, gpu::ReadHandle<'req>> {
+    let id = DataId::new(op.op_id(), item);
+
+    Request {
+        type_: RequestType::Data(DataRequest::new(
+            id,
+            VisibleDataLocation::GPU(gpu, dst_info),
+            op,
+            item,
+        )),
+        gen_poll: Box::new(move |ctx| {
+            let device = &ctx.device_contexts[&gpu];
+            let mut access = Some(device.storage.register_access(
+                device,
+                ctx.current_frame,
+                id,
+            ));
+            Box::new(
+                move || match device.storage.read(access.take().unwrap(), dst_info) {
+                    Ok(r) => {
+                        ctx.register_dependency_dataversion(r.version);
+                        Some(r)
+                    }
+                    Err(t) => {
+                        access = Some(t);
+                        None
+                    }
+                },
+            )
+        }),
+        _marker: Default::default(),
+    }
 }

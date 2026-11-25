@@ -9,6 +9,7 @@ use crate::{
     dim::{Dimension, DynDimension},
     dtypes::{DType, ElementType},
     gpu::{Access, Stage},
+    operator::OpaqueOperator,
     operators::tensor::TensorOperator,
     storage::gpu::{BufferAddress, PageTableHandle, StateCacheHandle, StateCacheResult},
     task::OpaqueTaskContext,
@@ -44,6 +45,17 @@ mod feedback_priority_tests {
 
     fn query(tensor: u64, chunk: u64) -> TensorQueryValue {
         TensorQueryValue((tensor << CHUNK_INDEX_BITS) | chunk)
+    }
+
+    #[test]
+    fn feedback_batches_are_bounded_by_bytes_but_always_progress() {
+        let sizes = [4usize, 4, 4, 4, 4];
+        assert_eq!(batch_len_within_bytes(sizes.iter().copied(), 5, 12), 3);
+        assert_eq!(batch_len_within_bytes(sizes.iter().copied(), 2, 12), 2);
+        assert_eq!(batch_len_within_bytes(sizes.iter().copied(), 5, 100), 5);
+        // An exhausted budget still admits one chunk so a round can never stall.
+        assert_eq!(batch_len_within_bytes(sizes.iter().copied(), 5, 0), 1);
+        assert_eq!(batch_len_within_bytes([64usize, 1].into_iter(), 5, 8), 1);
     }
 
     #[test]
@@ -181,8 +193,11 @@ impl RequestTableResult {
     }
 }
 
-/// Loading policy is separate from coarse-first request ordering. A complete preview
-/// is the minimum publishable volume; fine refinement may yield at its deadline.
+/// Loading policy is separate from coarse-first request ordering. Fine refinement yields at the
+/// refinement deadline. The preview is the minimum publishable volume and therefore gets the
+/// longer [`crate::runtime::Deadline::preview`] budget; it still yields then, so a preview whose
+/// live set does not fit the cache returns a (speculatively completed) frame instead of
+/// stalling the executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkRequestBudget {
     Interactive,
@@ -241,18 +256,50 @@ impl<'a> RequestTable<'a> {
         force_reset: bool,
         interactive_level_period: Option<usize>,
     ) -> RequestTableResult {
+        let targets = tensor_and_pt
+            .into_iter()
+            .map(|(tensor, pt)| PageTableTarget::tensor(tensor, pt))
+            .collect();
+        self.download_and_insert_targets(
+            ctx,
+            device,
+            targets,
+            batch_size,
+            budget,
+            force_reset,
+            interactive_level_period,
+        )
+        .await
+        .0
+    }
+
+    /// As [`Self::download_and_insert_with_budget`] for page tables of differently typed
+    /// tensors. The second result is true when this round was cut short by the device's
+    /// feedback byte budget (the requested chunks did not fit what may be pinned at once); the
+    /// remaining chunks are requested again by the next dispatch.
+    pub async fn download_and_insert_targets<'cref, 'inv>(
+        &mut self,
+        ctx: OpaqueTaskContext<'cref, 'inv>,
+        device: &'cref DeviceContext,
+        targets: Vec<PageTableTarget<'inv, '_>>,
+        batch_size: &mut usize,
+        budget: ChunkRequestBudget,
+        force_reset: bool,
+        interactive_level_period: Option<usize>,
+    ) -> (RequestTableResult, bool) {
+        let mut limited = false;
         if !self.0.newly_initialized && !force_reset {
             let mut to_request_linear = self.0.download_inserted(ctx, device).await;
 
             if to_request_linear.is_empty() {
-                return RequestTableResult::Done;
+                return (RequestTableResult::Done, false);
             }
 
-            let res = request_to_page_table_with_timeout(
+            let res = request_targets_to_page_table_with_timeout(
                 &ctx,
                 device,
                 &mut to_request_linear,
-                tensor_and_pt,
+                targets,
                 batch_size,
                 budget,
                 interactive_level_period,
@@ -262,13 +309,15 @@ impl<'a> RequestTable<'a> {
             // Clear request table for the next iteration
             device.with_cmd_buffer(|cmd| self.0.clear(cmd));
 
-            if let Err(crate::chunk_utils::Timeout) = res {
-                return RequestTableResult::Timeout;
+            match res {
+                Err(crate::chunk_utils::Timeout) => return (RequestTableResult::Timeout, false),
+                Ok(RoundOutcome::BudgetLimited) => limited = true,
+                Ok(RoundOutcome::Complete) => {}
             }
         } else {
             self.0.newly_initialized = false;
         }
-        RequestTableResult::Continue
+        (RequestTableResult::Continue, limited)
     }
 
     pub fn buffer_address(&self) -> BufferAddress {
@@ -333,6 +382,42 @@ fn sort_requested_chunks(
     }
 }
 
+/// One page table that feedback requests may be inserted into, with the type-erased operator
+/// that produces its chunks.
+pub struct PageTableTarget<'inv, 'p> {
+    pub op: &'inv dyn OpaqueOperator,
+    pub num_chunks: usize,
+    /// Size of one chunk in device memory; used to bound the bytes pinned per feedback round.
+    pub chunk_bytes: usize,
+    pub page_table: &'p PageTableHandle<'p>,
+}
+
+impl<'inv, 'p> PageTableTarget<'inv, 'p> {
+    pub fn tensor<D: Dimension, E: ElementType>(
+        tensor: &'inv TensorOperator<D, E>,
+        page_table: &'p PageTableHandle<'p>,
+    ) -> Self {
+        let dtype: DType = tensor.dtype().into();
+        Self {
+            op: &tensor.chunks,
+            num_chunks: tensor.metadata.dimension_in_chunks().hmul(),
+            chunk_bytes: dtype
+                .array_layout(tensor.metadata.num_chunk_elements())
+                .size(),
+            page_table,
+        }
+    }
+}
+
+/// How a feedback round ended when it did not time out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundOutcome {
+    /// Every requested chunk was inserted.
+    Complete,
+    /// The round stopped early because the device's feedback byte budget was exhausted.
+    BudgetLimited,
+}
+
 pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: ElementType>(
     ctx: &OpaqueTaskContext<'cref, 'inv>,
     device: &DeviceContext,
@@ -342,6 +427,50 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
     budget: ChunkRequestBudget,
     interactive_level_period: Option<usize>,
 ) -> Result<(), Timeout> {
+    request_targets_to_page_table_with_timeout(
+        ctx,
+        device,
+        to_request_linear,
+        tensor_and_pt
+            .into_iter()
+            .map(|(tensor, pt)| PageTableTarget::tensor(tensor, pt))
+            .collect(),
+        batch_size,
+        budget,
+        interactive_level_period,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Number of leading requests (at least one, so every round makes progress) whose chunk sizes
+/// fit `available` bytes.
+fn batch_len_within_bytes(
+    chunk_bytes: impl Iterator<Item = usize>,
+    max_len: usize,
+    available: usize,
+) -> usize {
+    let mut bytes = 0usize;
+    let mut len = 0usize;
+    for chunk_bytes in chunk_bytes.take(max_len) {
+        if len > 0 && bytes + chunk_bytes > available {
+            break;
+        }
+        bytes += chunk_bytes;
+        len += 1;
+    }
+    len
+}
+
+pub async fn request_targets_to_page_table_with_timeout<'cref, 'inv>(
+    ctx: &OpaqueTaskContext<'cref, 'inv>,
+    device: &DeviceContext,
+    to_request_linear: &mut [TensorQueryValue],
+    targets: Vec<PageTableTarget<'inv, '_>>,
+    batch_size: &mut usize,
+    budget: ChunkRequestBudget,
+    interactive_level_period: Option<usize>,
+) -> Result<RoundOutcome, Timeout> {
     // Full refinement keeps level/chunk locality. Interactive work instead admits the coarsest
     // requested level first: one coarse brick usually covers much more of the screen than one
     // level-zero brick, producing a useful bounded preview without increasing the I/O batch.
@@ -353,33 +482,52 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
 
     let max_batch_size = to_request_linear.len().max(*batch_size);
 
-    // Fulfill requests
+    // Chunks of a requested group stay pinned until they are inserted into their page table.
+    // Bound both what this round requests in total and what all rounds on this device pin at
+    // once; requests beyond the bound are simply re-emitted by the next dispatch. Each batch is
+    // inserted immediately so its chunks become evictable through the page-table LRU.
+    let round_budget = device.storage.feedback_round_budget().max(1);
+    let mut round_bytes = 0usize;
+
     let mut to_request_linear = &to_request_linear[..];
 
-    let mut res = Ok(());
+    let mut res = Ok(RoundOutcome::Complete);
 
-    let mut pos_and_chunk = (0..tensor_and_pt.len())
-        .into_iter()
-        .map(|i| (i, Vec::new()))
-        .collect::<BTreeMap<_, _>>();
     while !to_request_linear.is_empty() {
+        if round_bytes >= round_budget {
+            res = Ok(RoundOutcome::BudgetLimited);
+            break;
+        }
+        let available = round_budget
+            .saturating_sub(device.storage.feedback_inflight_bytes())
+            .min(round_budget - round_bytes);
+        let len = batch_len_within_bytes(
+            to_request_linear
+                .iter()
+                .map(|request| targets[request.level()].chunk_bytes),
+            (*batch_size).min(to_request_linear.len()),
+            available,
+        );
         let batch;
-        (batch, to_request_linear) =
-            to_request_linear.split_at((*batch_size).min(to_request_linear.len()));
-        //println!("Batch: {} | {:?}", batch.len(), batch[0]);
+        (batch, to_request_linear) = to_request_linear.split_at(len);
+
+        let batch_bytes = batch
+            .iter()
+            .map(|v| targets[v.level()].chunk_bytes)
+            .sum::<usize>();
+        let reservation = device.storage.reserve_feedback_bytes(batch_bytes);
 
         let to_request = batch.iter().map(|v| {
-            let (tensor, _pt) = tensor_and_pt[v.level()];
-            //println!("request: {:?} -> {} | {:?}", v, v.level(), v.chunk_index());
-            let dim_in_bricks = tensor.metadata.dimension_in_chunks();
-            let num_bricks = dim_in_bricks.hmul();
+            let target = &targets[v.level()];
+            let num_bricks = target.num_chunks;
             assert!(
                 (num_bricks as u64) < crate::storage::gpu::page_table::MAX_NUM_CHUNKS,
                 "Cannot create page table for tensor with {} chunks. Maximum number of chunks is {}.", num_bricks, crate::storage::gpu::page_table::MAX_NUM_CHUNKS,
             );
 
             assert!(v.chunk_index().0 < num_bricks as _);
-            tensor.chunks.request_gpu(
+            crate::operator::request_gpu_opaque(
+                target.op,
                 device.id,
                 v.chunk_index(),
                 DstBarrierInfo::from_semantics(Stage::COMPUTE_SHADER, Access::SHADER_READ),
@@ -389,17 +537,25 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
         let requested_bricks = ctx.submit(ctx.group(to_request)).await;
         crate::raycast_profile::source(profile_started, batch.len());
 
+        let mut pos_and_chunk = BTreeMap::<usize, Vec<_>>::new();
         for (chunk, tqv) in requested_bricks.into_iter().zip(batch.iter()) {
             pos_and_chunk
-                .get_mut(&tqv.level())
-                .unwrap()
+                .entry(tqv.level())
+                .or_default()
                 .push((tqv.chunk_index(), chunk));
         }
+        // We do NOT insert concurrently: for a large map `join_all` uses FuturesUnordered, which
+        // requires waker notifications that the task system does not provide.
+        for (level, pac) in pos_and_chunk.into_iter() {
+            targets[level].page_table.insert(*ctx, pac).await;
+        }
+        drop(reservation);
+        round_bytes += batch_bytes;
 
         let lateness = match budget {
             ChunkRequestBudget::Interactive => ctx.past_deadline(true),
             ChunkRequestBudget::Refinement => ctx.past_deadline(false),
-            ChunkRequestBudget::CompletePreview => None,
+            ChunkRequestBudget::CompletePreview => ctx.past_preview_deadline(),
         };
         if let Some(lateness) = lateness {
             if lateness > 2.0 {
@@ -410,26 +566,6 @@ pub async fn request_to_page_table_with_timeout<'cref, 'inv, D: Dimension, E: El
         }
 
         *batch_size = (*batch_size * 4).min(max_batch_size);
-    }
-
-    //let total_to_insert = pos_and_chunk.values().map(|v| v.len()).sum::<usize>();
-    //println!("Inserting {} total", total_to_insert);
-
-    // We do NOT use the following, because for a large pos_and_chunk (bigger than 30 currently) it
-    // uses FuturesUnordered, which requires "notifications" (via the wakers of futures) for
-    // futures to be polled again, which we do not provide (currently).
-    //let tensor_and_pt = &tensor_and_pt;
-    //futures::future::join_all(
-    //    pos_and_chunk
-    //        .into_iter()
-    //        .map(move |(level, pac)| async move {
-    //            tensor_and_pt[level].1.insert(*ctx, pac).await;
-    //        }),
-    //)
-    //.await;
-
-    for (level, pac) in pos_and_chunk.into_iter() {
-        tensor_and_pt[level].1.insert(*ctx, pac).await;
     }
 
     res

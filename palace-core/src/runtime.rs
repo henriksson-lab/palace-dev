@@ -371,20 +371,33 @@ pub struct RunTime {
 pub struct Deadline {
     pub interactive: Instant,
     pub refinement: Instant,
+    /// Latest time at which a progressive preview stops loading and publishes what it has.
+    /// The preview is the minimum publishable image, so it gets a longer (but finite) budget
+    /// than refinement: a scene whose preview live set does not fit the cache must still
+    /// return a frame instead of stalling.
+    pub preview: Instant,
 }
+
+/// Lower bound of the preview loading budget, see [`Deadline::preview`].
+pub const MIN_PREVIEW_BUDGET: Duration = Duration::from_millis(80);
+/// The preview may take this many frame durations (but at least [`MIN_PREVIEW_BUDGET`]).
+pub const PREVIEW_BUDGET_FRAMES: u32 = 8;
 
 impl Deadline {
     pub fn for_frame_duration(last_frame: Instant, duration: Duration) -> Self {
         Self {
             interactive: last_frame + duration,
             refinement: last_frame + 3 * duration,
+            preview: last_frame + (PREVIEW_BUDGET_FRAMES * duration).max(MIN_PREVIEW_BUDGET),
         }
     }
 
     pub fn never() -> Self {
+        let never = Instant::now() + std::time::Duration::from_secs(1 << 32);
         Self {
-            interactive: Instant::now() + std::time::Duration::from_secs(1 << 32),
-            refinement: Instant::now() + std::time::Duration::from_secs(1 << 32),
+            interactive: never,
+            refinement: never,
+            preview: never,
         }
     }
 }

@@ -636,6 +636,11 @@ impl<'cref, 'inv> OpaqueTaskContext<'cref, 'inv> {
         };
         lateness_for_deadline(self.start, deadline)
     }
+
+    /// Lateness relative to [`crate::runtime::Deadline::preview`].
+    pub fn past_preview_deadline(&self) -> Option<Lateness> {
+        lateness_for_deadline(self.start, self.deadline.preview)
+    }
 }
 
 fn lateness_for_deadline(start: Instant, deadline: Instant) -> Option<Lateness> {

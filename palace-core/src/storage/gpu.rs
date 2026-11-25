@@ -1055,6 +1055,24 @@ enum LRUItem {
 
 type PageTableLRU = super::LRUManagerInner<(OperatorId, BufferAddress)>;
 
+/// Fraction of the device cache (as `capacity / N`) that all feedback rounds may pin at once.
+pub const FEEDBACK_ROUND_BUDGET_FRACTION: u64 = 4;
+
+/// Releases a [`Storage::reserve_feedback_bytes`] reservation on drop.
+pub struct FeedbackReservation<'a> {
+    storage: &'a Storage,
+    bytes: usize,
+}
+
+impl Drop for FeedbackReservation<'_> {
+    fn drop(&mut self) {
+        let current = self.storage.feedback_inflight_bytes.get();
+        self.storage
+            .feedback_inflight_bytes
+            .set(current.saturating_sub(self.bytes));
+    }
+}
+
 pub struct Storage {
     data_index: RefCell<Map<DataId, Entry>>,
     old_preview_data_index: RefCell<
@@ -1074,6 +1092,10 @@ pub struct Storage {
     garbage_collect_id_gen: IdGenerator<GarbageCollectId>,
     manual_garbage_returns: Cell<u64>,
     page_table_page_cache: PageTablePageCache,
+    /// Bytes of chunks currently pinned by in-flight page-table feedback rounds of all tasks on
+    /// this device (requested but not yet handed to a page table). See
+    /// [`Storage::feedback_round_budget`].
+    feedback_inflight_bytes: Cell<usize>,
 }
 
 impl Storage {
@@ -1092,6 +1114,30 @@ impl Storage {
             garbage_collect_id_gen: Default::default(),
             manual_garbage_returns: 0.into(),
             page_table_page_cache: Default::default(),
+            feedback_inflight_bytes: 0.into(),
+        }
+    }
+
+    /// Bytes that page-table feedback rounds (raycaster, slice viewer, ...) may pin at once on
+    /// this device, summed over all concurrently running tasks. Chunks requested in one group
+    /// stay pinned until they are inserted into their page table, so without a bound a single
+    /// feedback round (up to the request table size, e.g. 2048 bricks) can exceed the whole
+    /// cache and the executor stalls with nothing evictable.
+    pub fn feedback_round_budget(&self) -> usize {
+        (self.capacity() / FEEDBACK_ROUND_BUDGET_FRACTION) as usize
+    }
+
+    pub fn feedback_inflight_bytes(&self) -> usize {
+        self.feedback_inflight_bytes.get()
+    }
+
+    /// Account `bytes` as pinned by a feedback round until the returned guard is dropped.
+    pub fn reserve_feedback_bytes(&self, bytes: usize) -> FeedbackReservation<'_> {
+        self.feedback_inflight_bytes
+            .set(self.feedback_inflight_bytes.get() + bytes);
+        FeedbackReservation {
+            storage: self,
+            bytes,
         }
     }
 
