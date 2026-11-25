@@ -17,7 +17,7 @@ use palace_core::{
     array::{TensorEmbeddingData, TensorMetaData},
     data::{Coordinate, CoordinateType},
     dim::{DDyn, DynDimension},
-    dtypes::{DType, ElementType, ScalarType},
+    dtypes::{DType, ElementType, ScalarType, StaticElementType},
     operator::{DataDescriptor, DataParam, OperatorDescriptor},
     operators::{
         resample::{smooth_downsample, DownsampleStep},
@@ -35,7 +35,7 @@ use zarrs::{
     filesystem::FilesystemStore,
     group::Group,
     node::{Node, NodePath},
-    storage::{ListableStorageTraits, ReadableStorageTraits, WritableStorageTraits},
+    storage::{ListableStorageTraits, ReadableStorageTraits, StorePrefix, WritableStorageTraits},
 };
 
 const SPACING_KEY: &str = "spacing_us";
@@ -139,9 +139,16 @@ pub struct ZarrSourceStateInner {
     metadata: TensorMetaData<DDyn>,
     embedding_data: TensorEmbeddingData<DDyn>,
     array: Array<dyn ZarrReadStorage>,
+    store: Arc<dyn ZarrReadStorage>,
     path: PathBuf,
     dtype: DType,
 }
+
+/// Per-chunk constant table of one Zarr array: see [`open_lod_with_absent_chunk_tables`].
+pub type AbsentChunkTable = TensorOperator<DDyn, StaticElementType<f32>>;
+
+/// Largest chunk grid for which an absent-chunk table is built (it is one Palace chunk).
+const MAX_ABSENT_CHUNK_TABLE_ELEMENTS: usize = 1 << 22;
 
 fn open_storage_for_read(path: &Path) -> Result<Arc<dyn ZarrReadStorage>, Error> {
     if path.extension().and_then(|s| s.to_str()) == Some("zip") {
@@ -163,8 +170,8 @@ pub fn open(
     tensor_location: String,
 ) -> Result<EmbeddedTensorOperator<DDyn, DType>, Error> {
     let store = open_storage_for_read(&path)?;
-    let array = Array::open(store, &tensor_location)?;
-    let state = ZarrSourceState::from_array(path, array)?;
+    let array = Array::open(Arc::clone(&store), &tensor_location)?;
+    let state = ZarrSourceState::from_array(path, array, store)?;
     Ok(state.operate())
 }
 
@@ -183,6 +190,20 @@ pub fn open_lod(
     path: PathBuf,
     level_prefix: String,
 ) -> Result<LODTensorOperator<DDyn, DType>, Error> {
+    Ok(open_lod_with_absent_chunk_tables(path, level_prefix)?.0)
+}
+
+/// [`open_lod`] that also returns, per level (in the same order), a table with one f32 per
+/// chunk of that level: the array's fill value for chunks absent from the store (which read as
+/// the fill value) and [`palace_core::operators::const_chunks::MARKER_NOT_CONST_BITS`] for
+/// chunks that exist. It is computed lazily from one key listing of the array, without
+/// reading chunk data, and can serve as a raycaster constant-brick table so that empty regions
+/// of sparsely written canvases are neither loaded nor uploaded. A level gets `None` when its
+/// fill value has no f32 representation, it uses storage transformers or its grid is too large.
+pub fn open_lod_with_absent_chunk_tables(
+    path: PathBuf,
+    level_prefix: String,
+) -> Result<(LODTensorOperator<DDyn, DType>, Vec<Option<AbsentChunkTable>>), Error> {
     let store = open_storage_for_read(&path)?;
     // NGFF stores often contain auxiliary non-Zarr directories alongside their declared arrays.
     // Opening a recursive `Node` first makes one such directory invalidate an otherwise valid
@@ -201,10 +222,15 @@ pub fn open_lod(
                     NgffCoordinateTransformation::Scale { scale } => Some(scale.clone()),
                     NgffCoordinateTransformation::Other => None,
                 });
-            let state = ZarrSourceState::from_array_with_spacing(path.clone(), array, spacing)?;
-            levels.push(state.operate());
+            let state = ZarrSourceState::from_array_with_spacing(
+                path.clone(),
+                array,
+                Arc::clone(&store),
+                spacing,
+            )?;
+            levels.push(state);
         }
-        return sort_lod_levels(levels);
+        return lod_with_tables(levels);
     }
     let mut leafs = Vec::new();
     // A valid Palace single-array store has metadata only at `/array`, not necessarily at the
@@ -223,11 +249,77 @@ pub fn open_lod(
     let mut levels = Vec::new();
     for key in level_array_keys {
         let array = Array::open(Arc::clone(&store), &key.to_string())?;
-        let state = ZarrSourceState::from_array(path.clone(), array)?;
-        levels.push(state.operate());
+        let state = ZarrSourceState::from_array(path.clone(), array, Arc::clone(&store))?;
+        levels.push(state);
     }
 
-    sort_lod_levels(levels)
+    lod_with_tables(levels)
+}
+
+/// Keys of all entries below `array`'s path, or `None` if the store cannot list them.
+fn present_chunk_keys(
+    array: &Array<dyn ZarrReadStorage>,
+    store: &Arc<dyn ZarrReadStorage>,
+) -> Option<std::collections::HashSet<String>> {
+    let array_path = array.path().as_str().trim_matches('/');
+    let prefix = if array_path.is_empty() {
+        String::new()
+    } else {
+        format!("{array_path}/")
+    };
+    let prefix = StorePrefix::new(prefix).ok()?;
+    let keys = store.list_prefix(&prefix).ok()?;
+    Some(keys.iter().map(|key| key.as_str().to_owned()).collect())
+}
+
+/// Table values in Palace chunk-index order: `fill` for chunks absent from the store,
+/// `MARKER_NOT_CONST_BITS` for present chunks and chunks whose presence is unknown.
+fn absent_chunk_values(
+    metadata: &TensorMetaData<DDyn>,
+    array: &Array<dyn ZarrReadStorage>,
+    store: &Arc<dyn ZarrReadStorage>,
+    fill: f32,
+) -> Vec<f32> {
+    let not_const = f32::from_bits(palace_core::operators::const_chunks::MARKER_NOT_CONST_BITS);
+    let dim_in_chunks = metadata.dimension_in_chunks();
+    let mut values = vec![not_const; dim_in_chunks.hmul()];
+    let present = present_chunk_keys(array, store);
+    for coordinates in dim_in_chunks
+        .iter()
+        .map(|n| 0..n.raw)
+        .multi_cartesian_product()
+    {
+        let zarr_pos = coordinates.iter().map(|c| *c as u64).collect::<Vec<_>>();
+        let key = array.chunk_key(&zarr_pos);
+        let exists = match &present {
+            Some(present) => Some(present.contains(key.as_str())),
+            None => store.size_key(&key).ok().map(|size| size.is_some()),
+        };
+        if exists == Some(false) {
+            let chunk_pos = Vector::<DDyn, u32>::try_from(coordinates).unwrap().chunk();
+            values[metadata.chunk_index(&chunk_pos).raw() as usize] = fill;
+        }
+    }
+    values
+}
+
+fn lod_with_tables(
+    mut states: Vec<ZarrSourceState>,
+) -> Result<(LODTensorOperator<DDyn, DType>, Vec<Option<AbsentChunkTable>>), Error> {
+    // Same (stable) order as `sort_lod_levels`, which only re-checks it below.
+    states.sort_by(|l, r| {
+        l.inner
+            .embedding_data
+            .spacing
+            .length()
+            .total_cmp(&r.inner.embedding_data.spacing.length())
+    });
+    let tables = states
+        .iter()
+        .map(ZarrSourceState::absent_chunk_table)
+        .collect();
+    let lod = sort_lod_levels(states.iter().map(ZarrSourceState::operate).collect())?;
+    Ok((lod, tables))
 }
 
 fn sort_lod_levels(
@@ -275,13 +367,18 @@ fn ngff_array_location(path: &str) -> Result<String, Error> {
 }
 
 impl ZarrSourceState {
-    fn from_array(path: PathBuf, array: Array<dyn ZarrReadStorage>) -> Result<Self, Error> {
-        Self::from_array_with_spacing(path, array, None)
+    fn from_array(
+        path: PathBuf,
+        array: Array<dyn ZarrReadStorage>,
+        store: Arc<dyn ZarrReadStorage>,
+    ) -> Result<Self, Error> {
+        Self::from_array_with_spacing(path, array, store, None)
     }
 
     fn from_array_with_spacing(
         path: PathBuf,
         array: Array<dyn ZarrReadStorage>,
+        store: Arc<dyn ZarrReadStorage>,
         ngff_spacing: Option<Vec<f32>>,
     ) -> Result<Self, Error> {
         let dimensions = from_zarr_pos(array.shape()).global();
@@ -333,11 +430,92 @@ impl ZarrSourceState {
                 metadata,
                 embedding_data,
                 array,
+                store,
                 path,
                 dtype,
             }
             .into(),
         })
+    }
+
+    /// The array's fill value as the f32 the raycaster classifies, if representable.
+    fn fill_value_f32(&self) -> Option<f32> {
+        let bytes = self.inner.array.fill_value().as_ne_bytes();
+        let dtype = self.inner.dtype;
+        if dtype.size != 1 || bytes.len() != dtype.element_layout().size() {
+            return None;
+        }
+        let value = match dtype.scalar {
+            ScalarType::U8 => bytes[0] as f32,
+            ScalarType::I8 => bytes[0] as i8 as f32,
+            ScalarType::U16 => u16::from_ne_bytes(bytes.try_into().ok()?) as f32,
+            ScalarType::I16 => i16::from_ne_bytes(bytes.try_into().ok()?) as f32,
+            ScalarType::U32 => u32::from_ne_bytes(bytes.try_into().ok()?) as f32,
+            ScalarType::I32 => i32::from_ne_bytes(bytes.try_into().ok()?) as f32,
+            ScalarType::U64 => u64::from_ne_bytes(bytes.try_into().ok()?) as f32,
+            ScalarType::I64 => i64::from_ne_bytes(bytes.try_into().ok()?) as f32,
+            ScalarType::F32 => f32::from_ne_bytes(bytes.try_into().ok()?),
+        };
+        (value.to_bits() != palace_core::operators::const_chunks::MARKER_NOT_CONST_BITS)
+            .then_some(value)
+    }
+
+    /// One f32 per chunk (a single Palace chunk): the fill value where the chunk is absent from
+    /// the store, `MARKER_NOT_CONST_BITS` where it exists or its presence cannot be determined.
+    fn absent_chunk_table(&self) -> Option<AbsentChunkTable> {
+        if !self
+            .inner
+            .array
+            .storage_transformers()
+            .create_metadatas()
+            .is_empty()
+        {
+            return None;
+        }
+        let fill = self.fill_value_f32()?;
+        let dimensions = self
+            .inner
+            .metadata
+            .dimension_in_chunks()
+            .map(|n| palace_core::data::GlobalCoordinate::from(n.raw));
+        let elements = dimensions.hmul();
+        if elements == 0 || elements > MAX_ABSENT_CHUNK_TABLE_ELEMENTS {
+            return None;
+        }
+        let metadata = TensorMetaData {
+            chunk_size: dimensions.map(palace_core::data::LocalCoordinate::interpret_as),
+            dimensions,
+        };
+        Some(TensorOperator::with_state(
+            OperatorDescriptor::with_name("ZarrSourceState::absent_chunk_table"),
+            StaticElementType::<f32>::default(),
+            metadata,
+            (DataParam(self.clone()), DataParam(fill.to_bits())),
+            |ctx, positions, _loc, (this, fill)| {
+                async move {
+                    let fill = f32::from_bits(**fill);
+                    let metadata = &this.inner.metadata;
+                    let array = &this.inner.array;
+                    let store = &this.inner.store;
+                    let elements = metadata.dimension_in_chunks().hmul();
+                    for position in positions {
+                        let mut out = ctx
+                            .submit(ctx.alloc_slot_num_elements(position, elements).unwrap_value())
+                            .await;
+                        let out_data = &mut *out;
+                        ctx.submit(ctx.spawn_compute(move || {
+                            let values = absent_chunk_values(metadata, array, store, fill);
+                            palace_core::data::write_slice_uninit(out_data, &values);
+                        }))
+                        .await;
+                        // Safety: every element was written above.
+                        unsafe { out.initialized(*ctx) };
+                    }
+                    Ok(())
+                }
+                .into()
+            },
+        ))
     }
 
     fn operate(&self) -> EmbeddedTensorOperator<DDyn, DType> {
@@ -786,6 +964,70 @@ mod tests {
         assert_eq!(lod.levels[0].embedding_data.spacing[1], 1.0);
         assert_eq!(lod.levels[1].embedding_data.spacing[0], 4.0);
         assert_eq!(lod.levels[1].embedding_data.spacing[2], 2.0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn absent_chunks_read_as_fill_value_in_the_constant_table() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("palace-zarr-absent-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"multiscales":[{"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1.0,1.0,1.0]}]}]}]}}"#,
+        )
+        .unwrap();
+        let level = root.join("0");
+        fs::create_dir(&level).unwrap();
+        fs::write(
+            level.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"array","shape":[8,12,8],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":7,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}}"#,
+        )
+        .unwrap();
+        // Presence alone matters; the table never reads chunk bytes.
+        let present = [[1u32, 2, 0], [0, 0, 1]];
+        for [z, y, x] in present {
+            let directory = level.join("c").join(z.to_string()).join(y.to_string());
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join(x.to_string()), vec![0u8; 4 * 4 * 4 * 2]).unwrap();
+        }
+
+        let (lod, tables) = open_lod_with_absent_chunk_tables(root.clone(), "/level".into()).unwrap();
+        assert_eq!(lod.levels.len(), 1);
+        assert_eq!(tables.len(), 1);
+        let table = tables[0].as_ref().expect("uint16 fill value has a table");
+        assert_eq!(table.metadata.dimensions.raw().iter().copied().collect::<Vec<_>>(), vec![2, 3, 2]);
+        assert_eq!(table.metadata.chunk_size.raw(), table.metadata.dimensions.raw());
+
+        let store = open_storage_for_read(&root).unwrap();
+        let array = Array::open(Arc::clone(&store), "/0").unwrap();
+        let state = ZarrSourceState::from_array(root.clone(), array, Arc::clone(&store)).unwrap();
+        assert_eq!(state.fill_value_f32(), Some(7.0));
+        let values = absent_chunk_values(&state.inner.metadata, &state.inner.array, &state.inner.store, 7.0);
+        assert_eq!(values.len(), 12);
+        let metadata = &state.inner.metadata;
+        let mut not_const = 0;
+        for z in 0..2u32 {
+            for y in 0..3u32 {
+                for x in 0..2u32 {
+                    let position = Vector::<DDyn, u32>::try_from(vec![z, y, x]).unwrap().chunk();
+                    let value = values[metadata.chunk_index(&position).raw() as usize];
+                    if present.contains(&[z, y, x]) {
+                        assert_eq!(
+                            value.to_bits(),
+                            palace_core::operators::const_chunks::MARKER_NOT_CONST_BITS
+                        );
+                        not_const += 1;
+                    } else {
+                        assert_eq!(value, 7.0);
+                    }
+                }
+            }
+        }
+        assert_eq!(not_const, 2);
         fs::remove_dir_all(root).unwrap();
     }
 }

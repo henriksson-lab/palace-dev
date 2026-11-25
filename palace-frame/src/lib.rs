@@ -16,16 +16,15 @@ pub use palace_core::transfunc::TransFuncOperator;
 use palace_core::{
     array::{ImageMetaData, VolumeMetaData},
     data::{LocalVoxelPosition, Vector, VoxelPosition},
-    dim::{D1, D3, D4},
+    dim::{DDyn, Dimension, D1, D3, D4},
     dtypes::{DType, ElementType, ScalarType, StaticElementType},
     jit::jit,
     mat::Matrix,
     operators::{
         self,
         raycaster::{
-            entry_exit_points, raycast, raycast_multi, raycast_multi_placed,
-            raycast_multi_placed_displaced, CameraState, CompositingMode,
-            RaycastQuality, RaycasterConfig,
+            entry_exit_points, raycast, raycast_multi_sources, CameraState, CompositingMode,
+            ConstBrickTable, RaycastQuality, RaycasterConfig,
         },
         rechunk::{rechunk, ChunkSize},
         slice::{slice_and_squash_embedded, Range},
@@ -48,7 +47,8 @@ use palace_core::{
 pub struct PersistentFrameRenderer {
     runtime: RunTime,
     volumes: HashMap<VolumeKey, LODVolumeOperator<StaticElementType<f32>>>,
-    raw_scalar_volumes: HashMap<VolumeKey, LODVolumeOperator<DType>>,
+    /// Scalar selections with their per-level constant-brick tables (empty Zarr chunks).
+    raw_scalar_volumes: HashMap<VolumeKey, (LODVolumeOperator<DType>, ConstBrickTable)>,
     volume_lru: VecDeque<VolumeKey>,
     max_cached_datasets: usize,
 }
@@ -910,7 +910,7 @@ impl PersistentFrameRenderer {
     > {
         if let Some(selection) = selection {
             let source_started = Instant::now();
-            let (volume, hit) = self.cached_raw_scalar_volume(root.as_ref(), selection)?;
+            let ((volume, _), hit) = self.cached_raw_scalar_volume(root.as_ref(), selection)?;
             let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
             let frame_started = Instant::now();
             let frame = render_dynamic_volume_with_camera_frame_using(
@@ -948,7 +948,7 @@ impl PersistentFrameRenderer {
         &mut self,
         root: &Path,
         selection: ScalarVolumeSelection,
-    ) -> Result<(LODVolumeOperator<DType>, bool), FrameError> {
+    ) -> Result<((LODVolumeOperator<DType>, ConstBrickTable), bool), FrameError> {
         let key = VolumeKey {
             root: root.to_path_buf(),
             selection: Some(selection),
@@ -965,7 +965,7 @@ impl PersistentFrameRenderer {
                     .selection
                     .as_ref()
                     .expect("raw scalar cache keys always carry a selection");
-                let volume = load_local_zarr_scalar_volume_raw(&key.root, selection)?;
+                let volume = load_local_zarr_scalar_volume_raw_with_tables(&key.root, selection)?;
                 while self.volumes.len() + self.raw_scalar_volumes.len() >= self.max_cached_datasets
                 {
                     let Some(oldest) = self.volume_lru.pop_front() else {
@@ -1047,16 +1047,20 @@ impl PersistentFrameRenderer {
         }
         let source_started = Instant::now();
         let mut volumes = Vec::with_capacity(sources.len());
+        let mut tables = Vec::with_capacity(sources.len());
         let mut all_hit = true;
         for source in sources {
-            let (volume, hit) = self.cached_raw_scalar_volume(&source.root, source.selection)?;
+            let ((volume, table), hit) =
+                self.cached_raw_scalar_volume(&source.root, source.selection)?;
             volumes.push(volume);
+            tables.push(table);
             all_hit &= hit;
         }
         let source_ms = source_started.elapsed().as_secs_f64() * 1_000.0;
         let frame_started = Instant::now();
         let frame = render_dynamic_volumes_with_camera_frame(
             volumes,
+            tables,
             frame_size,
             controls,
             transfers,
@@ -1919,6 +1923,40 @@ fn load_local_zarr_scalar_volume_raw(
     root: impl AsRef<Path>,
     selection: &ScalarVolumeSelection,
 ) -> Result<LODVolumeOperator<DType>, FrameError> {
+    Ok(load_local_zarr_scalar_volume_raw_with_tables(root, selection)?.0)
+}
+
+/// Slice a source's per-chunk constant table like its data: a scalar (channel/time) index
+/// selects the chunk holding it, full spatial axes keep the chunk grid. Returns `None` if the
+/// result does not describe exactly the sliced level's bricks.
+fn slice_const_chunk_table(
+    table: palace_core::operators::tensor::TensorOperator<DDyn, StaticElementType<f32>>,
+    level_chunk_size: &[u32],
+    ranges: &[Range],
+    sliced_dim_in_chunks: &[u32],
+) -> Option<palace_core::operators::tensor::VolumeOperator<StaticElementType<f32>>> {
+    let table_ranges = ranges
+        .iter()
+        .zip(level_chunk_size)
+        .map(|(range, chunk)| match range {
+            Range::Scalar(index) => Some(Range::Scalar(index / (*chunk).max(1))),
+            Range::Full => Some(Range::Full),
+            Range::FromTo(..) => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let sliced = palace_core::operators::slice::slice_and_squash(
+        table,
+        palace_core::vec::Vector::new(table_ranges),
+    )
+    .ok()?
+    .try_into_static::<D3>()?;
+    (sliced.metadata.dimensions.raw().iter().eq(sliced_dim_in_chunks.iter())).then_some(sliced)
+}
+
+fn load_local_zarr_scalar_volume_raw_with_tables(
+    root: impl AsRef<Path>,
+    selection: &ScalarVolumeSelection,
+) -> Result<(LODVolumeOperator<DType>, ConstBrickTable), FrameError> {
     if selection.channel_axis.is_none() && selection.source_index != 0 {
         return Err(FrameError::InvalidSelection(
             "a source without a channel axis only has channel zero".into(),
@@ -1936,13 +1974,13 @@ fn load_local_zarr_scalar_volume_raw(
     }
 
     let chunk_size_hint = palace_core::vec::Vector::fill_with_len(ChunkSize::Fixed(128.into()), 3);
-    let dynamic = palace_io::open_or_create_lod(
+    let (dynamic, _, chunk_tables) = palace_io::open_or_create_lod_with_const_chunk_tables(
         root.as_ref().to_path_buf(),
         palace_io::Hints::new().chunk_size(chunk_size_hint),
-    )?
-    .0;
+    )?;
     let mut sliced = Vec::with_capacity(dynamic.levels.len());
-    for level in dynamic.levels {
+    let mut sliced_tables = Vec::with_capacity(dynamic.levels.len());
+    for (level, chunk_table) in dynamic.levels.into_iter().zip(chunk_tables) {
         let dimension_count = level.inner.metadata.dimensions.len();
         let scalar_axes = [selection.channel_axis, selection.time_axis]
             .into_iter()
@@ -1979,14 +2017,30 @@ fn load_local_zarr_scalar_volume_raw(
                 }
             })
             .collect::<Vec<_>>();
-        sliced.push(slice_and_squash_embedded(
-            level,
-            palace_core::vec::Vector::new(ranges),
-        )?);
+        let level_chunk_size = level.inner.metadata.chunk_size.raw().iter().copied().collect::<Vec<u32>>();
+        let level = slice_and_squash_embedded(level, palace_core::vec::Vector::new(ranges.clone()))?;
+        let sliced_dim_in_chunks = level
+            .inner
+            .metadata
+            .dimension_in_chunks()
+            .raw()
+            .iter()
+            .copied()
+            .collect::<Vec<u32>>();
+        sliced_tables.push(chunk_table.and_then(|table| {
+            slice_const_chunk_table(
+                table,
+                &level_chunk_size,
+                &ranges,
+                &sliced_dim_in_chunks,
+            )
+        }));
+        sliced.push(level);
     }
-    LODTensorOperator { levels: sliced }
+    let volume = LODTensorOperator { levels: sliced }
         .try_into_static()
-        .ok_or_else(|| FrameError::InvalidSelection("selection did not produce XYZ".into()))
+        .ok_or_else(|| FrameError::InvalidSelection("selection did not produce XYZ".into()))?;
+    Ok((volume, sliced_tables))
 }
 
 fn load_local_zarr_scalar_volume(
@@ -2192,6 +2246,7 @@ fn cast_dynamic_volume_to_f32(
 
 fn render_dynamic_volumes_with_camera_frame(
     volumes: Vec<LODVolumeOperator<DType>>,
+    const_tables: Vec<ConstBrickTable>,
     frame_size: FrameSize,
     controls: CameraControls,
     transfers: Vec<ScalarTransfer>,
@@ -2224,6 +2279,7 @@ fn render_dynamic_volumes_with_camera_frame(
                 controls,
                 transfers,
                 preview_only,
+                const_tables,
             )
         }};
     }
@@ -2242,6 +2298,7 @@ fn render_dynamic_volumes_with_camera_frame(
                 controls,
                 transfers,
                 preview_only,
+                const_tables,
             ),
         };
     }
@@ -2254,6 +2311,7 @@ fn render_dynamic_volumes_with_camera_frame(
         controls,
         transfers,
         preview_only,
+        const_tables,
     )
 }
 
@@ -2263,15 +2321,25 @@ fn render_volumes_with_camera_frame<E: ElementType>(
     controls: CameraControls,
     transfers: Vec<ScalarTransfer>,
 ) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
-    render_volumes_with_camera_frame_using(volumes, frame_size, controls, transfers, false)
+    render_volumes_with_camera_frame_using(
+        volumes,
+        frame_size,
+        controls,
+        transfers,
+        false,
+        Vec::new(),
+    )
 }
 
+/// `const_tables` is empty or holds one constant-brick table per source (see
+/// [`ConstBrickTable`]); bricks known to be uniform are then never loaded.
 fn render_volumes_with_camera_frame_using<E: ElementType>(
     volumes: Vec<LODVolumeOperator<E>>,
     frame_size: FrameSize,
     controls: CameraControls,
     transfers: Vec<ScalarTransfer>,
     preview_only: bool,
+    const_tables: Vec<ConstBrickTable>,
 ) -> Result<palace_core::operators::tensor::FrameOperator, FrameError> {
     if volumes.len() != transfers.len() || volumes.is_empty() {
         return Err(FrameError::InvalidTransfer);
@@ -2328,11 +2396,17 @@ fn render_volumes_with_camera_frame_using<E: ElementType>(
             .into_iter()
             .map(ScalarTransfer::operator)
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(raycast_multi(
+        let source_from_ray = vec![Matrix::<D4, f32>::identity(D4::new()); volumes.len()];
+        let displacements = vec![None; volumes.len()];
+        return Ok(raycast_multi_sources(
             volumes,
             entry_exit,
             transfer_operators,
+            source_from_ray,
+            Vector::<D3, f32>::fill(0.0),
             config,
+            displacements,
+            const_tables,
         )?);
     }
     // Build one physical ray box around every placed source while retaining the reference
@@ -2422,24 +2496,15 @@ fn render_volumes_with_camera_frame_using<E: ElementType>(
         .into_iter()
         .map(ScalarTransfer::operator)
         .collect::<Result<Vec<_>, _>>()?;
-    if displacements.iter().any(Option::is_some) {
-        return Ok(raycast_multi_placed_displaced(
-            volumes,
-            entry_exit,
-            transfer_operators,
-            source_from_ray,
-            ray_box_extent,
-            config,
-            displacements,
-        )?);
-    }
-    Ok(raycast_multi_placed(
+    Ok(raycast_multi_sources(
         volumes,
         entry_exit,
         transfer_operators,
         source_from_ray,
         ray_box_extent,
         config,
+        displacements,
+        const_tables,
     )?)
 }
 
@@ -3088,6 +3153,7 @@ mod tests {
                 CameraControls::default(),
                 transfers,
                 preview_only,
+                Vec::new(),
             )
             .unwrap()
         };

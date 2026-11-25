@@ -329,6 +329,47 @@ pub fn open_or_create_lod(
     Ok((vol.into(), LodOrigin::Dynamic))
 }
 
+/// Per-level constant-chunk tables of an opened LOD (see
+/// `palace_zarr::open_lod_with_absent_chunk_tables`); one entry per level, each an f32 tensor
+/// with one element per chunk of that level, or `None` when unknown.
+pub type ConstChunkTables = Vec<
+    Option<
+        palace_core::operators::tensor::TensorOperator<
+            DDyn,
+            palace_core::dtypes::StaticElementType<f32>,
+        >,
+    >,
+>;
+
+/// [`open_or_create_lod`] that also returns constant-chunk tables for formats that can tell
+/// cheaply which chunks are uniform (currently: Zarr chunks absent from the store read as the
+/// fill value). Every other source, a rechunked source and a dynamically created pyramid get
+/// `None` for every level; the volume itself is opened exactly as [`open_or_create_lod`] would.
+pub fn open_or_create_lod_with_const_chunk_tables(
+    path: PathBuf,
+    hints: Hints,
+) -> Result<(LODTensorOperator<DDyn, DType>, LodOrigin, ConstChunkTables), Box<dyn std::error::Error>>
+{
+    #[cfg(feature = "zarr")]
+    if !hints.rechunk {
+        if let Some(file) = path.file_name() {
+            let file = file.to_string_lossy();
+            let segments = file.split('.').collect::<Vec<_>>();
+            if matches!(segments[..], [.., "zarr"] | [.., "zarr", "zip"]) {
+                let location_hint = hints.location.clone().unwrap_or("/level".to_owned());
+                if let Ok((volume, tables)) =
+                    palace_zarr::open_lod_with_absent_chunk_tables(path.clone(), location_hint)
+                {
+                    return Ok((volume, LodOrigin::Existing, tables));
+                }
+            }
+        }
+    }
+    let (volume, origin) = open_or_create_lod(path, hints)?;
+    let tables = vec![None; volume.levels.len()];
+    Ok((volume, origin, tables))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
