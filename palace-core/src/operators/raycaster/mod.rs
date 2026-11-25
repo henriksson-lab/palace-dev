@@ -7,7 +7,8 @@ use crevice::glsl::GlslStruct;
 use crate::{
     array::{ImageMetaData, VolumeEmbeddingData, VolumeMetaData},
     chunk_utils::{
-        ChunkRequestBudget, FeedbackTableElement, RequestTable, RequestTableResult, UseTable,
+        ChunkRequestBudget, FeedbackTableElement, PageTableTarget, RequestTable,
+        RequestTableResult, UseTable,
     },
     data::{GlobalCoordinate, Matrix, Vector},
     dim::*,
@@ -42,7 +43,16 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3_stub_gen::derive::*;
 
-use super::tensor::{FrameOperator, ImageOperator, LODVolumeOperator};
+use super::tensor::{FrameOperator, ImageOperator, LODVolumeOperator, VolumeOperator};
+
+/// Constant-brick table of one raycast source: per pyramid level (finest first), an optional
+/// f32 tensor with one element per brick of that level. An element is the brick's uniform value
+/// when the whole brick is known to hold that value (for example a chunk absent from a Zarr
+/// store, which reads as the fill value), and [`crate::operators::const_chunks::MARKER_NOT_CONST_BITS`]
+/// otherwise. A brick known to be constant is classified from the table and never requested,
+/// so empty space neither costs uploads nor occupies device cache. Levels without a table
+/// (`None`) are sampled normally.
+pub type ConstBrickTable = Vec<Option<VolumeOperator<StaticElementType<f32>>>>;
 
 #[cfg_attr(feature = "python", pyclass)]
 #[cfg_attr(feature = "python", gen_stub_pyclass)]
@@ -787,6 +797,7 @@ pub fn raycast<E: ElementType>(
         Vector::<D3, f32>::fill(0.0),
         config,
         vec![None],
+        Vec::new(),
     )
 }
 
@@ -978,7 +989,85 @@ pub fn raycast_multi_placed_displaced<E: ElementType>(
         ray_box_extent,
         config,
         displacements,
+        Vec::new(),
     )
+}
+
+/// The general multi-source entry point: [`raycast_multi_placed_displaced`] (or, with a zero
+/// `ray_box_extent`, the co-registered [`raycast_multi`]) with an optional constant-brick table
+/// per source. `const_brick_tables` is empty or has one entry per source; each entry has one
+/// (optional) table per pyramid level whose dimensions equal that level's dimension in bricks.
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_multi_sources<E: ElementType>(
+    inputs: Vec<LODVolumeOperator<E>>,
+    entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
+    transfers: Vec<TransFuncOperator>,
+    source_from_ray: Vec<Matrix<D4, f32>>,
+    ray_box_extent: Vector<D3, f32>,
+    config: RaycasterConfig,
+    displacements: Vec<Option<RayDisplacement>>,
+    const_brick_tables: Vec<ConstBrickTable>,
+) -> Result<FrameOperator, Error> {
+    if displacements.len() != inputs.len()
+        || displacements
+            .iter()
+            .flatten()
+            .any(|displacement| !displacement.valid())
+        || displacements
+            .iter()
+            .flatten()
+            .map(RayDisplacement::coefficient_count)
+            .sum::<usize>()
+            > (1 << 22)
+    {
+        return Err("Palace displacement requires one valid field (or none) per source".into());
+    }
+    validate_const_brick_tables(&inputs, &const_brick_tables)?;
+    raycast_multi_placed_with(
+        inputs,
+        entry_exit_points,
+        transfers,
+        source_from_ray,
+        ray_box_extent,
+        config,
+        displacements,
+        const_brick_tables,
+    )
+}
+
+fn validate_const_brick_tables<E: ElementType>(
+    inputs: &[LODVolumeOperator<E>],
+    tables: &[ConstBrickTable],
+) -> Result<(), Error> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    if tables.len() != inputs.len() {
+        return Err("Palace constant-brick tables require one entry per source".into());
+    }
+    for (source, (input, table)) in inputs.iter().zip(tables).enumerate() {
+        if table.len() != input.levels.len() {
+            return Err(format!(
+                "constant-brick table of source {source} has {} levels, the source {}",
+                table.len(),
+                input.levels.len()
+            )
+            .into());
+        }
+        for (level, (data, table)) in input.levels.iter().zip(table).enumerate() {
+            if let Some(table) = table {
+                if table.metadata.dimensions.raw() != data.metadata.dimension_in_chunks().raw() {
+                    return Err(format!(
+                        "constant-brick table of source {source} level {level} has size {:?}, expected {:?}",
+                        table.metadata.dimensions.raw(),
+                        data.metadata.dimension_in_chunks().raw()
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// March up to [`MAX_RAYCAST_CHANNELS`] scalar volumes in one ray coordinate frame.
@@ -1006,6 +1095,7 @@ pub fn raycast_multi_placed<E: ElementType>(
         ray_box_extent,
         config,
         displacements,
+        Vec::new(),
     )
 }
 
@@ -1013,6 +1103,10 @@ pub fn raycast_multi_placed<E: ElementType>(
 /// device address, so this bounds per-ray state (sample arrays, previous scalars), not bindings.
 pub const MAX_RAYCAST_CHANNELS: usize = 32;
 
+/// Largest factor by which feedback-budget pressure may coarsen a tile's LOD choice.
+const MAX_LOD_PRESSURE: f32 = 16.0;
+
+#[allow(clippy::too_many_arguments)]
 fn raycast_multi_placed_with<E: ElementType>(
     inputs: Vec<LODVolumeOperator<E>>,
     entry_exit_points: ImageOperator<StaticElementType<[f32; 8]>>,
@@ -1021,6 +1115,7 @@ fn raycast_multi_placed_with<E: ElementType>(
     ray_box_extent: Vector<D3, f32>,
     config: RaycasterConfig,
     displacements: Vec<Option<RayDisplacement>>,
+    const_brick_tables: Vec<ConstBrickTable>,
 ) -> Result<FrameOperator, Error> {
     if inputs.is_empty() || inputs.len() > MAX_RAYCAST_CHANNELS || inputs.len() != transfers.len() {
         return Err(format!(
@@ -1073,6 +1168,12 @@ fn raycast_multi_placed_with<E: ElementType>(
             "unplaced multi-channel Palace raycasting requires co-registered pyramids".into(),
         );
     }
+    // Per-source tables are consumed by the multi-channel shader path only.
+    let const_brick_tables = if inputs.len() >= 2 {
+        const_brick_tables
+    } else {
+        Vec::new()
+    };
     raycast_impl(
         inputs,
         entry_exit_points,
@@ -1082,6 +1183,7 @@ fn raycast_multi_placed_with<E: ElementType>(
         ray_box_extent,
         config,
         displacements,
+        const_brick_tables,
     )
 }
 
@@ -1095,6 +1197,7 @@ fn raycast_impl<E: ElementType>(
     ray_box_extent: Vector<D3, f32>,
     config: RaycasterConfig,
     displacements: Vec<Option<RayDisplacement>>,
+    channel_const_tables: Vec<ConstBrickTable>,
 ) -> Result<FrameOperator, Error> {
     #[repr(C)]
     #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
@@ -1109,7 +1212,10 @@ fn raycast_impl<E: ElementType>(
         isosurface_opacity: f32,
         num_levels: u32,
         ray_box_extent: Vector<D3, f32>,
-        ray_box_extent_padding: u32,
+        /// Nonzero for a speculative completion pass: march every unfinished ray to its end
+        /// using only resident bricks (the finest resident level, coarser if the wanted one
+        /// is missing), write only the output colour and leave the persistent ray state alone.
+        speculative: u32,
     }
 
     /// Matches `ChannelTF` in raycaster.glsl (scalar layout).
@@ -1135,7 +1241,10 @@ fn raycast_impl<E: ElementType>(
         /// Row-major homogeneous Palace Z,Y,X transform. Scalar layout keeps these twelve
         /// floats contiguous for the shader's fixed-size array.
         source_from_ray: [f32; 12],
-        _padding: [u32; 2],
+        /// Feedback tensor index of this level's constant-brick table (valid if its root is
+        /// not null).
+        const_table_index: u32,
+        _padding: u32,
     }
 
     let input = &inputs[0];
@@ -1154,6 +1263,14 @@ fn raycast_impl<E: ElementType>(
     } else {
         None
     };
+    let has_channel_const_tables = channel_const_tables
+        .iter()
+        .any(|table| table.iter().any(Option::is_some));
+    let channel_const_tables = if has_channel_const_tables {
+        channel_const_tables
+    } else {
+        Vec::new()
+    };
 
     Ok(TensorOperator::unbatched(
         op_descriptor!(),
@@ -1162,7 +1279,7 @@ fn raycast_impl<E: ElementType>(
         (
             inputs,
             entry_exit_points.clone(),
-            const_brick_table,
+            (const_brick_table, channel_const_tables),
             transfers.into_iter().map(DataParam).collect::<Vec<_>>(),
             DataParam((source_from_ray, displacements)),
             DataParam(ray_box_extent),
@@ -1177,7 +1294,7 @@ fn raycast_impl<E: ElementType>(
          (
             inputs,
             entry_exit_points,
-            const_brick_table,
+            (const_brick_table, channel_const_tables),
             transfers,
             source_from_ray,
             ray_box_extent,
@@ -1301,14 +1418,31 @@ fn raycast_impl<E: ElementType>(
                         *progress_state = RaycastingState::Empty.into();
                     });
                 });
+                // Per-tile LOD pressure: multiplies the configured coarseness after a feedback
+                // round had to be cut short because the requested bricks did not fit the
+                // device's feedback budget. Coarser levels need fewer bricks, so a live set that
+                // does not fit degrades to a coarser image instead of thrashing or stalling.
+                let lod_pressure = ctx
+                    .submit(ctx.access_state_cache::<f32>(pos, "lod_pressure", 1))
+                    .await;
+                let mut lod_pressure = unsafe {
+                    lod_pressure.init(|r| {
+                        crate::data::fill_uninit(r, 1.0f32);
+                    })
+                };
+                let [ref mut lod_pressure] = &mut *lod_pressure else {
+                    panic!("Invalid size");
+                };
+
                 // GPU state allocation can reset progress after eviction. Derive the
                 // phase only after every state buffer has been restored or initialized.
-                let lod_coarseness = match progress_state.unpack() {
+                let base_lod_coarseness = match progress_state.unpack() {
                     RaycastingState::Empty | RaycastingState::RenderingPreview => {
                         config.lod_coarseness * config.preview_lod_coarseness_modifier
                     }
                     _ => config.lod_coarseness,
                 };
+                let mut lod_coarseness = base_lod_coarseness * *lod_pressure;
 
                 let mut reset_state = matches!(progress_state.unpack(), RaycastingState::Empty)
                     || (config.quality != RaycastQuality::PreviewOnly
@@ -1348,7 +1482,7 @@ fn raycast_impl<E: ElementType>(
                         **num_channels,
                         request_table_size,
                         use_table_size,
-                        DataParam((placed_scene, has_displacement)),
+                        DataParam((placed_scene, has_displacement, !channel_const_tables.is_empty())),
                         // Preview-only changes CPU scheduling, not the GPU kernel.
                         DataParam(RaycasterConfig {
                             quality: RaycastQuality::Progressive,
@@ -1367,7 +1501,7 @@ fn raycast_impl<E: ElementType>(
                         dtype,
                         const_table_dtype,
                     )| {
-                        let (placed_scene, has_displacement) = *scene_flags;
+                        let (placed_scene, has_displacement, channel_tables) = *scene_flags;
                         ComputePipelineBuilder::new({
                             let s = Shader::new(include_str!("raycaster.glsl"))
                                 .push_const_block::<PushConstants>()
@@ -1393,6 +1527,11 @@ fn raycast_impl<E: ElementType>(
                             // the optional displacement table.
                             let s = if has_displacement {
                                 s.define("DISPLACEMENT_BINDING", 8)
+                            } else {
+                                s
+                            };
+                            let s = if channel_tables {
+                                s.define("CHANNEL_CONST_TABLES", 1)
                             } else {
                                 s
                             };
@@ -1549,7 +1688,8 @@ fn raycast_impl<E: ElementType>(
                             }),
                             const_brick_table_page_table_root,
                             const_brick_table_chunk_dim,
-                            _padding: Default::default(),
+                            const_table_index: (input.levels.len() + lods.len()) as u32,
+                            _padding: 0,
                         });
                     }
                     for (channel, additional_input) in inputs.iter().enumerate().skip(1) {
@@ -1572,8 +1712,35 @@ fn raycast_impl<E: ElementType>(
                                 }),
                                 const_brick_table_page_table_root: BufferAddress::null(),
                                 const_brick_table_chunk_dim: Vector::<D3, u32>::fill(0).into(),
-                                _padding: Default::default(),
+                                const_table_index: 0,
+                                _padding: 0,
                             });
+                        }
+                    }
+                    // Per-source constant-brick tables follow the data levels (and the legacy
+                    // single-source table, which never coexists with them) in feedback order.
+                    let first_channel_table_index = lod_data.len()
+                        + const_brick_table
+                            .as_ref()
+                            .map_or(0, |table| table.levels.len());
+                    let mut channel_table_data = Vec::new();
+                    for (channel, tables) in channel_const_tables.iter().enumerate() {
+                        for (level, table) in tables.iter().enumerate() {
+                            let Some(table) = table else {
+                                continue;
+                            };
+                            let page_table = device
+                                .storage
+                                .get_page_table(*ctx, device, table.chunks.descriptor(), dst_info)
+                                .await;
+                            let record = &mut lods[channel * input.levels.len() + level];
+                            record.const_brick_table_page_table_root =
+                                buffer_address(device, page_table.buffer);
+                            record.const_brick_table_chunk_dim =
+                                table.metadata.chunk_size.raw().into();
+                            record.const_table_index =
+                                (first_channel_table_index + channel_table_data.len()) as u32;
+                            channel_table_data.push((table, page_table));
                         }
                     }
 
@@ -1667,93 +1834,7 @@ fn raycast_impl<E: ElementType>(
                     } else {
                         None
                     };
-                    // If output storage was evicted independently of the ray-state buffers,
-                    // one dispatch must reconstruct it even when feedback is already empty.
-                    let mut output_needs_restore = reuse_res.new;
-                    // Actual rendering
-                    let timed_out = 'outer: loop {
-                        // Make requests visible
-                        ctx.submit(device.barrier(
-                            SrcBarrierInfo::from_semantics(
-                                Stage::COMPUTE_SHADER,
-                                Access::SHADER_WRITE | Access::SHADER_READ,
-                            ),
-                            DstBarrierInfo::from_semantics(
-                                Stage::TRANSFER | Stage::COMPUTE_SHADER,
-                                Access::TRANSFER_READ | Access::SHADER_WRITE,
-                            ),
-                        ))
-                        .await;
-
-                        let iter = input
-                            .levels
-                            .iter()
-                            .map(|t| &t.inner)
-                            .zip(lod_data[..input.levels.len()].iter().map(|d| &d.0));
-                        let iter = iter.chain(
-                            inputs
-                                .iter()
-                                .skip(1)
-                                .flat_map(|input| input.levels.iter().map(|t| &t.inner))
-                                .zip(lod_data[input.levels.len()..].iter().map(|d| &d.0)),
-                        );
-                        let iter: Box<dyn Iterator<Item = _>> =
-                            if let Some(const_brick_table) = const_brick_table {
-                                Box::new(
-                                    iter.chain(
-                                        const_brick_table.levels.iter().map(|t| &t.inner).zip(
-                                            lod_data[..input.levels.len()]
-                                                .iter()
-                                                .map(|d| d.2.as_ref().unwrap()),
-                                        ),
-                                    ),
-                                )
-                            } else {
-                                Box::new(iter)
-                            };
-                        let tensors_and_pts = iter.collect::<Vec<_>>();
-
-                        let (request_result, ()) = futures::join!(
-                            request_table.download_and_insert_with_budget(
-                                *ctx,
-                                device,
-                                tensors_and_pts,
-                                request_batch_size,
-                                if in_preview {
-                                    ChunkRequestBudget::CompletePreview
-                                } else {
-                                    ChunkRequestBudget::Refinement
-                                },
-                                reset_state,
-                                Some(input.levels.len()),
-                            ),
-                            use_table.download_and_note_use(*ctx, device)
-                        );
-
-                        if let Some(queries) = &profile_queries {
-                            queries.collect(device);
-                        }
-                        // Make writes to the request table visible (including initialization)
-                        ctx.submit(device.barrier(
-                            SrcBarrierInfo::from_semantics(
-                                Stage::TRANSFER | Stage::COMPUTE_SHADER,
-                                Access::TRANSFER_WRITE | Access::SHADER_WRITE,
-                            ),
-                            DstBarrierInfo::from_semantics(
-                                Stage::COMPUTE_SHADER,
-                                Access::SHADER_READ | Access::SHADER_WRITE,
-                            ),
-                        ))
-                        .await;
-
-                        // Empty feedback confirms the preceding dispatch completed this tile.
-                        // Keep that output instead of dispatching every finished ray once again.
-                        if request_result == RequestTableResult::Done && !output_needs_restore {
-                            break 'outer false;
-                        }
-
-                        // Now first try a render pass to collect bricks to load (or just to finish the
-                        // rendering
+                    let dispatch = |speculative: bool, reset_state: bool, lod_coarseness: f32| {
                         device.with_cmd_buffer(|cmd| {
                             let mut descriptors: Vec<&dyn AsDescriptors> = vec![
                                 &gpu_brick_out,
@@ -1781,9 +1862,8 @@ fn raycast_impl<E: ElementType>(
                                 isosurface_opacity: config.isosurface_opacity,
                                 num_levels: input.levels.len() as u32,
                                 ray_box_extent: **ray_box_extent,
-                                ray_box_extent_padding: 0,
+                                speculative: speculative as u32,
                             };
-                            reset_state = false;
 
                             unsafe {
                                 let raw_cmd = cmd.raw();
@@ -1800,6 +1880,110 @@ fn raycast_impl<E: ElementType>(
                                 }
                             }
                         });
+                    };
+
+                    // If output storage was evicted independently of the ray-state buffers,
+                    // one dispatch must reconstruct it even when feedback is already empty.
+                    let mut output_needs_restore = reuse_res.new;
+                    // Actual rendering
+                    let timed_out = 'outer: loop {
+                        // Make requests visible
+                        ctx.submit(device.barrier(
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE | Access::SHADER_READ,
+                            ),
+                            DstBarrierInfo::from_semantics(
+                                Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                                Access::TRANSFER_READ | Access::SHADER_WRITE,
+                            ),
+                        ))
+                        .await;
+
+                        let mut targets = Vec::with_capacity(
+                            lod_data.len() * 2 + channel_table_data.len(),
+                        );
+                        targets.extend(
+                            input
+                                .levels
+                                .iter()
+                                .map(|t| &t.inner)
+                                .chain(
+                                    inputs
+                                        .iter()
+                                        .skip(1)
+                                        .flat_map(|input| input.levels.iter().map(|t| &t.inner)),
+                                )
+                                .zip(lod_data.iter().map(|d| &d.0))
+                                .map(|(tensor, pt)| PageTableTarget::tensor(tensor, pt)),
+                        );
+                        if let Some(const_brick_table) = const_brick_table {
+                            targets.extend(
+                                const_brick_table
+                                    .levels
+                                    .iter()
+                                    .map(|t| &t.inner)
+                                    .zip(
+                                        lod_data[..input.levels.len()]
+                                            .iter()
+                                            .map(|d| d.2.as_ref().unwrap()),
+                                    )
+                                    .map(|(tensor, pt)| PageTableTarget::tensor(tensor, pt)),
+                            );
+                        }
+                        targets.extend(
+                            channel_table_data
+                                .iter()
+                                .map(|(tensor, pt)| PageTableTarget::tensor(*tensor, pt)),
+                        );
+
+                        let ((request_result, budget_limited), ()) = futures::join!(
+                            request_table.download_and_insert_targets(
+                                *ctx,
+                                device,
+                                targets,
+                                request_batch_size,
+                                if in_preview {
+                                    ChunkRequestBudget::CompletePreview
+                                } else {
+                                    ChunkRequestBudget::Refinement
+                                },
+                                reset_state,
+                                Some(input.levels.len()),
+                            ),
+                            use_table.download_and_note_use(*ctx, device)
+                        );
+                        if budget_limited && *lod_pressure < MAX_LOD_PRESSURE {
+                            *lod_pressure = (*lod_pressure * 2.0).min(MAX_LOD_PRESSURE);
+                            lod_coarseness = base_lod_coarseness * *lod_pressure;
+                        }
+
+                        if let Some(queries) = &profile_queries {
+                            queries.collect(device);
+                        }
+                        // Make writes to the request table visible (including initialization)
+                        ctx.submit(device.barrier(
+                            SrcBarrierInfo::from_semantics(
+                                Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                                Access::TRANSFER_WRITE | Access::SHADER_WRITE,
+                            ),
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ | Access::SHADER_WRITE,
+                            ),
+                        ))
+                        .await;
+
+                        // Empty feedback confirms the preceding dispatch completed this tile.
+                        // Keep that output instead of dispatching every finished ray once again.
+                        if request_result == RequestTableResult::Done && !output_needs_restore {
+                            break 'outer false;
+                        }
+
+                        // Now first try a render pass to collect bricks to load (or just to finish the
+                        // rendering
+                        dispatch(false, reset_state, lod_coarseness);
+                        reset_state = false;
 
                         output_needs_restore = false;
                         match request_result {
@@ -1809,8 +1993,42 @@ fn raycast_impl<E: ElementType>(
                         }
                     };
 
+                    // Only an unfinished preview needs this: it is what a timed-out frame
+                    // publishes. Refinement output is presented once it has converged.
+                    if timed_out && in_preview {
+                        // Publishing the paused march would show every ray that waits for a
+                        // brick as ending there (unloaded tissue looks absent). Complete each
+                        // unfinished ray once more from its saved state, using only resident data
+                        // (the finest resident level, coarser where the wanted brick is missing),
+                        // into the output colour only. The persistent ray state is untouched, so
+                        // the next pass continues the exact march.
+                        ctx.submit(device.barrier(
+                            SrcBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_WRITE | Access::SHADER_READ,
+                            ),
+                            DstBarrierInfo::from_semantics(
+                                Stage::COMPUTE_SHADER,
+                                Access::SHADER_READ | Access::SHADER_WRITE,
+                            ),
+                        ))
+                        .await;
+                        dispatch(true, false, lod_coarseness);
+                    }
+
                     let new_state = if config.quality == RaycastQuality::PreviewOnly {
-                        RaycastingState::PreviewDone
+                        // A preview that ran out of time is not complete; continue it when the
+                        // same view is requested again instead of freezing the partial image.
+                        if timed_out
+                            && matches!(
+                                progress_state.unpack(),
+                                RaycastingState::Empty | RaycastingState::RenderingPreview
+                            )
+                        {
+                            RaycastingState::RenderingPreview
+                        } else {
+                            RaycastingState::PreviewDone
+                        }
                     } else {
                         match progress_state.unpack() {
                             RaycastingState::Empty | RaycastingState::RenderingPreview => {
@@ -1880,7 +2098,7 @@ mod shader_tests {
             isosurface_opacity: f32,
             num_levels: u32,
             ray_box_extent: Vector<D3, f32>,
-            ray_box_extent_padding: u32,
+            speculative: u32,
         }
 
         Shader::new(include_str!("raycaster.glsl"))
@@ -1894,6 +2112,46 @@ mod shader_tests {
             .define("INPUT_DTYPE", "float")
             .build(shaderc::ShaderKind::Compute)
             .expect("native isosurface shader must compile");
+    }
+
+    #[test]
+    fn single_source_const_table_variant_compiles_to_spirv_without_a_device() {
+        #[repr(C)]
+        #[derive(Copy, Clone, Pod, Zeroable, GlslStruct)]
+        struct TestPushConstants {
+            request_table: BufferAddress,
+            use_table: BufferAddress,
+            out_mem_dim: Vector<D2, u32>,
+            lod_coarseness: f32,
+            oversampling_factor: f32,
+            reset_state: u32,
+            isosurface_value: f32,
+            isosurface_opacity: f32,
+            num_levels: u32,
+            ray_box_extent: Vector<D3, f32>,
+            speculative: u32,
+        }
+
+        for placed in [false, true] {
+            let shader = Shader::new(include_str!("raycaster.glsl"))
+                .push_const_block::<TestPushConstants>()
+                .define("NUM_CHANNELS", 1)
+                .define("USE_TABLE_SIZE", 2048)
+                .define("REQUEST_TABLE_SIZE", 2048)
+                .define("COMPOSITING_DVR", 1)
+                .define("SHADING_NONE", 1)
+                .define("RENDER_VOLUME", 1)
+                .define("INPUT_DTYPE", "float")
+                .define("CONST_TABLE_DTYPE", "float");
+            let shader = if placed {
+                shader.define("PLACED_SCENE", 1)
+            } else {
+                shader
+            };
+            shader
+                .build(shaderc::ShaderKind::Compute)
+                .expect("single-source const-table shader must compile");
+        }
     }
 
     #[test]
@@ -1911,38 +2169,52 @@ mod shader_tests {
             isosurface_opacity: f32,
             num_levels: u32,
             ray_box_extent: Vector<D3, f32>,
-            ray_box_extent_padding: u32,
+            speculative: u32,
         }
 
+        let u16_dtype = DType::scalar(crate::dtypes::ScalarType::U16);
         for channels in [2, 3, 4, 8, 16, 32] {
             for (placed, coalesced) in [(false, false), (true, false), (false, true), (true, true)]
             {
-                let shader = Shader::new(include_str!("raycaster.glsl"))
-                    .push_const_block::<TestPushConstants>()
-                    .define("NUM_CHANNELS", channels)
-                    .define("USE_TABLE_SIZE", 2048)
-                    .define("REQUEST_TABLE_SIZE", 2048)
-                    .define("COMPOSITING_DVR", 1)
-                    .define("SHADING_NONE", 1)
-                    .define("RENDER_VOLUME", 1)
-                    .define("INPUT_DTYPE", "float");
-                let shader = if placed {
-                    shader.define("PLACED_SCENE", 1)
-                } else {
+                for (tables, displaced) in [(false, false), (true, false), (true, true)] {
+                    let shader = Shader::new(include_str!("raycaster.glsl"))
+                        .push_const_block::<TestPushConstants>()
+                        .define("NUM_CHANNELS", channels)
+                        .define("USE_TABLE_SIZE", 2048)
+                        .define("REQUEST_TABLE_SIZE", 2048)
+                        .define("COMPOSITING_DVR", 1)
+                        .define("SHADING_NONE", 1)
+                        .define("RENDER_VOLUME", 1)
+                        .define("INPUT_DTYPE", u16_dtype.glsl_type())
+                        .ext(u16_dtype.glsl_ext());
+                    let shader = if placed {
+                        shader.define("PLACED_SCENE", 1)
+                    } else {
+                        shader
+                    };
+                    let shader = if coalesced {
+                        shader.define("COALESCE_FEEDBACK", 1)
+                    } else {
+                        shader
+                    };
+                    let shader = if tables {
+                        shader.define("CHANNEL_CONST_TABLES", 1)
+                    } else {
+                        shader
+                    };
+                    let shader = if displaced {
+                        shader.define("DISPLACEMENT_BINDING", 8)
+                    } else {
+                        shader
+                    };
                     shader
-                };
-                let shader = if coalesced {
-                    shader.define("COALESCE_FEEDBACK", 1)
-                } else {
-                    shader
-                };
-                shader
-                    .build(shaderc::ShaderKind::Compute)
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "native {channels}-channel placed={placed} coalesced={coalesced} volume shader must compile: {error}"
-                        )
-                    });
+                        .build(shaderc::ShaderKind::Compute)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "native {channels}-channel placed={placed} coalesced={coalesced} tables={tables} displaced={displaced} volume shader must compile: {error}"
+                            )
+                        });
+                }
             }
         }
     }

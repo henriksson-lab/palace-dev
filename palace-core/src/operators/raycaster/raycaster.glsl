@@ -27,6 +27,8 @@ struct LOD {
     UVec3 const_brick_table_chunk_size;
     Vec3 spacing;
     float source_from_ray[12];
+    // Feedback tensor index of this level's constant-brick table (if its root is not null).
+    uint const_table_index;
     uint _padding;
 };
 
@@ -366,6 +368,115 @@ u8vec3 apply_phong_shading(u8vec4 sample_u8, vec3 normal, vec3 view, vec3 light)
     return from_uniform(o);
 }
 
+#if NUM_CHANNELS >= 2 && defined(CHANNEL_CONST_TABLES)
+// Look up the constant-brick table of `level` for the brick holding voxel `position`. Returns the
+// sample result of the table lookup; `is_const`/`value` are valid when it is SAMPLE_RES_FOUND.
+int lookup_const_brick(LOD level, TensorMetaData(3) data_md, float[3] position,
+                       UseTableType use_table, inout ChunkSampleState state,
+                       out bool is_const, out float value) {
+    is_const = false;
+    value = 0.0;
+    TensorMetaData(3) table_md;
+    table_md.dimensions = dim_in_bricks(data_md);
+    table_md.chunk_size = level.const_brick_table_chunk_size.vals;
+    // Callers pass in-volume (non-negative) positions; try_sample truncates to the brick.
+    float[3] brick_position = div(position, to_float(data_md.chunk_size));
+    float table_value;
+    try_sample(float, 3, brick_position, table_md, level.const_brick_table_page_table_root,
+               use_table, USE_TABLE_SIZE, state, table_value);
+    if(state.result == SAMPLE_RES_FOUND) {
+        is_const = floatBitsToUint(table_value) != MARKER_NOT_CONST_BITS;
+        value = table_value;
+    }
+    return state.result;
+}
+
+bool has_const_table(LOD level) {
+    return uint64_t(level.const_brick_table_page_table_root) != 0UL;
+}
+
+// Ray distance from continuous source voxel position `voxel` (moving by `voxel_dir` per unit
+// ray distance) until nearest-neighbour sampling leaves the brick containing `position`.
+float distance_to_brick_exit(vec3 voxel, vec3 voxel_dir, float[3] position, TensorMetaData(3) md) {
+    float limit = uintBitsToFloat(0x7F800000u);
+    for(int d = 0; d < 3; ++d) {
+        float chunk = float(md.chunk_size[d]);
+        float brick = floor(position[d] / chunk);
+        float low = brick * chunk - 0.5;
+        float high = min((brick + 1.0) * chunk, float(md.dimensions[d])) - 0.5;
+        float c = voxel[2 - d];
+        float v = voxel_dir[2 - d];
+        if(v > 0.0) {
+            limit = min(limit, (high - c) / v);
+        } else if(v < 0.0) {
+            limit = min(limit, (c - low) / -v);
+        }
+    }
+    return max(limit, 0.0);
+}
+
+// Ray distance until a ray currently outside the source box may enter it (infinite if never).
+float distance_to_box_entry(vec3 voxel, vec3 voxel_dir, TensorMetaData(3) md) {
+    float t_near = 0.0;
+    float t_far = uintBitsToFloat(0x7F800000u);
+    for(int d = 0; d < 3; ++d) {
+        float low = -0.5;
+        float high = float(md.dimensions[d]) - 0.5;
+        float c = voxel[2 - d];
+        float v = voxel_dir[2 - d];
+        if(v == 0.0) {
+            if(c < low || c >= high) {
+                return uintBitsToFloat(0x7F800000u);
+            }
+        } else {
+            float a = (low - c) / v;
+            float b = (high - c) / v;
+            t_near = max(t_near, min(a, b));
+            t_far = min(t_far, max(a, b));
+        }
+    }
+    return t_far < t_near ? uintBitsToFloat(0x7F800000u) : t_near;
+}
+#endif
+
+// Speculative completion: the finest resident level coarser than `level_num` that holds the
+// sample of `channel` at ray point `p_ray`. Nothing is requested.
+bool sample_resident_coarser(uint channel, uint level_num, vec3 p_ray, UseTableType use_table,
+                             out float value) {
+    value = 0.0;
+    for(uint l = level_num + 1u; l < consts.num_levels; ++l) {
+        LOD lv = vol.levels[channel * consts.num_levels + l];
+        TensorMetaData(3) md;
+        md.dimensions = lv.dimensions.vals;
+        md.chunk_size = lv.chunk_size.vals;
+        vec3 point = displace_point(channel, source_from_ray_point(lv, p_ray));
+        float[3] position = from_glsl(round(world_to_voxel(point, lv)));
+#if NUM_CHANNELS >= 2 && defined(CHANNEL_CONST_TABLES)
+        if(has_const_table(lv)) {
+            ChunkSampleState table_state = init_chunk_sample_state();
+            bool is_const;
+            float const_value;
+            int found = lookup_const_brick(lv, md, position, use_table, table_state, is_const, const_value);
+            if(found == SAMPLE_RES_FOUND && is_const) {
+                value = const_value;
+                return true;
+            }
+        }
+#endif
+        ChunkSampleState state = init_chunk_sample_state();
+        INPUT_DTYPE raw;
+        try_sample(INPUT_DTYPE, 3, position, md, lv.page_table_root, use_table, USE_TABLE_SIZE, state, raw);
+        if(state.result == SAMPLE_RES_FOUND) {
+            value = float(raw);
+            return true;
+        }
+        if(state.result == SAMPLE_RES_OUTSIDE) {
+            return false;
+        }
+    }
+    return false;
+}
+
 void main()
 {
     uvec2 out_pos = gl_GlobalInvocationID.xy;
@@ -376,6 +487,7 @@ void main()
     UseTableType use_table = UseTableType(consts.use_table);
 
     EEPoint eep;
+    bool speculative = consts.speculative != 0u;
 
     if(!(out_pos.x >= out_mem_dim.x || out_pos.y >= out_mem_dim.y)) {
 
@@ -446,10 +558,16 @@ void main()
                 // Cache chunk access between try_sample calls
                 ChunkSampleState sample_state = init_chunk_sample_state();
 #if NUM_CHANNELS >= 2
-                ChunkSampleState additional_sample_states[NUM_CHANNELS - 1];
-                for(uint channel = 1u; channel < NUM_CHANNELS; ++channel) {
-                    additional_sample_states[channel - 1u] = init_chunk_sample_state();
+                ChunkSampleState channel_sample_states[NUM_CHANNELS];
+                for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                    channel_sample_states[channel] = init_chunk_sample_state();
                 }
+#ifdef CHANNEL_CONST_TABLES
+                ChunkSampleState channel_table_states[NUM_CHANNELS];
+                for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                    channel_table_states[channel] = init_chunk_sample_state();
+                }
+#endif
 #endif
                 ChunkSampleState cbt_sample_state = init_chunk_sample_state();
 
@@ -502,7 +620,7 @@ void main()
                     }
 #endif
 
-                    #ifdef CONST_TABLE_DTYPE
+                    #if defined(CONST_TABLE_DTYPE) && NUM_CHANNELS == 1
                     TensorMetaData(3) const_table_m_in;
                     float[3] sample_chunk_pos = div(pos_voxel, to_float(m_in.chunk_size));
                     const_table_m_in.dimensions = dim_in_bricks(m_in);
@@ -554,14 +672,167 @@ void main()
                             continue;
                         }
                     } else if(cbt_sample_state.result == SAMPLE_RES_NOT_PRESENT) {
-                        uint64_t query_value = pack_tensor_query_value(cbt_sample_state.chunk_pos_linear, level_num + consts.num_levels);
-                        try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE, query_value);
-                        break;
+                        // A speculative pass falls through to the (possibly resident) data.
+                        if(!speculative) {
+                            uint64_t query_value = pack_tensor_query_value(cbt_sample_state.chunk_pos_linear, level_num + consts.num_levels);
+                            try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE, query_value);
+                            break;
+                        }
                     } else /*cbt_sample_state.result == SAMPLE_RES_OUTSIDE*/ {
                         // Should only happen at the border of the volume due to rounding errors
                     }
                     #endif
 
+                    #if NUM_CHANNELS >= 2
+                    {
+                        u8vec4 sample_colors[NUM_CHANNELS];
+                        bool missing = false;
+                        bool any_found = false;
+#ifdef CHANNEL_CONST_TABLES
+                        // Every channel is constant (from its table) or outside its source at
+                        // this sample: the composition is then constant until the nearest brick
+                        // exit / box entry, so the ray may leap there in one step.
+                        bool all_uniform = true;
+                        float uniform_distance = uintBitsToFloat(0x7F800000u);
+#endif
+                        for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                            uint tensor_level = channel * consts.num_levels + level_num;
+                            LOD channel_level = vol.levels[tensor_level];
+                            TensorMetaData(3) channel_metadata;
+                            channel_metadata.dimensions = channel_level.dimensions.vals;
+                            channel_metadata.chunk_size = channel_level.chunk_size.vals;
+                            vec3 channel_point = displace_point(
+                                channel, source_from_ray_point(channel_level, p_ray));
+                            vec3 channel_voxel_f = world_to_voxel(channel_point, channel_level);
+                            float[3] channel_position = from_glsl(round(channel_voxel_f));
+#ifdef CHANNEL_CONST_TABLES
+                            bool inside_source = all(less_than_equal(fill(to_int(channel_position), 0), to_int(channel_position)))
+                                && all(less_than(to_int(channel_position), to_int(channel_metadata.dimensions)));
+#ifdef DISPLACEMENT_BINDING
+                            // A displaced source may fold content across brick and box borders.
+                            bool may_leap = displacement.values[channel * 16u] <= 0.0;
+#else
+                            bool may_leap = true;
+#endif
+                            vec3 channel_voxel_dir = source_from_ray_direction(channel_level, dir)
+                                / to_glsl_vec3(channel_level.spacing);
+                            if(inside_source && has_const_table(channel_level)) {
+                                bool is_const;
+                                float const_value;
+                                int table_result = lookup_const_brick(
+                                    channel_level, channel_metadata, channel_position, use_table,
+                                    channel_table_states[channel], is_const, const_value);
+                                if(table_result == SAMPLE_RES_FOUND && is_const) {
+                                    // The brick is uniform: classify the table value and never
+                                    // request (or upload) the brick itself.
+                                    sample_colors[channel] = classify_channel(channel, const_value);
+                                    any_found = true;
+                                    if(may_leap) {
+                                        uniform_distance = min(uniform_distance, distance_to_brick_exit(
+                                            channel_voxel_f, channel_voxel_dir, channel_position,
+                                            channel_metadata));
+                                    } else {
+                                        all_uniform = false;
+                                    }
+                                    continue;
+                                }
+                                if(table_result == SAMPLE_RES_NOT_PRESENT && !speculative) {
+                                    // Learn whether the brick is constant before loading it.
+                                    uint64_t query_value = pack_tensor_query_value(
+                                        channel_table_states[channel].chunk_pos_linear,
+                                        channel_level.const_table_index);
+                                    try_insert_into_hash_table(
+                                        request_table.values, REQUEST_TABLE_SIZE, query_value);
+                                    missing = true;
+                                    all_uniform = false;
+                                    continue;
+                                }
+                            }
+                            if(!inside_source) {
+                                sample_colors[channel] = u8vec4(0);
+                                if(may_leap) {
+                                    uniform_distance = min(uniform_distance, distance_to_box_entry(
+                                        channel_voxel_f, channel_voxel_dir, channel_metadata));
+                                } else {
+                                    all_uniform = false;
+                                }
+                                continue;
+                            }
+                            all_uniform = false;
+#endif
+                            INPUT_DTYPE channel_intensity_raw;
+                            try_sample(
+                                INPUT_DTYPE,
+                                3,
+                                channel_position,
+                                channel_metadata,
+                                channel_level.page_table_root,
+                                use_table,
+                                USE_TABLE_SIZE,
+                                channel_sample_states[channel],
+                                channel_intensity_raw
+                            );
+                            if(channel_sample_states[channel].result == SAMPLE_RES_NOT_PRESENT) {
+                                if(speculative) {
+                                    // Speculative completion: the finest resident coarser level
+                                    // stands in; nothing is requested.
+                                    float coarse_intensity;
+                                    if(sample_resident_coarser(channel, level_num, p_ray, use_table, coarse_intensity)) {
+                                        sample_colors[channel] = classify_channel(channel, coarse_intensity);
+                                        any_found = true;
+                                    } else {
+                                        sample_colors[channel] = u8vec4(0);
+                                    }
+                                    continue;
+                                }
+                                uint64_t query_value = pack_tensor_query_value(
+                                    channel_sample_states[channel].chunk_pos_linear,
+                                    tensor_level
+                                );
+                                try_insert_into_hash_table(
+                                    request_table.values, REQUEST_TABLE_SIZE, query_value);
+                                // Request the other channels at this same ray position now,
+                                // rather than serializing one channel per GPU feedback round.
+                                // Nothing is composited until all required samples are resident.
+                                missing = true;
+                                continue;
+                            }
+                            if(channel_sample_states[channel].result == SAMPLE_RES_OUTSIDE) {
+                                sample_colors[channel] = u8vec4(0);
+                            } else {
+                                sample_colors[channel] = classify_channel(
+                                    channel, float(channel_intensity_raw));
+                                any_found = true;
+                            }
+                        }
+                        if(missing) {
+                            break;
+                        }
+                        float this_step = step;
+#ifdef CHANNEL_CONST_TABLES
+                        if(all_uniform && uniform_distance > step) {
+                            // Stay on the step grid and never pass the first sample that may
+                            // differ (the leap ends at or before the nearest border).
+                            this_step = isinf(uniform_distance)
+                                ? max(t_end - t, step)
+                                : max(floor(uniform_distance / step) * step, step);
+                        }
+#endif
+                        if(!any_found) {
+                            t += this_step;
+                            continue;
+                        }
+                        float sample_t = t;
+                        float norm_step = this_step / diag;
+                        bool contributed = update_multi_channel_state(
+                            t, state_color, sample_colors, norm_step);
+                        if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
+                            ray_distance = eep.entry_distance + sample_t;
+                        }
+                        // `t` is T_DONE (NaN) when the ray saturated; it stays NaN.
+                        t += this_step - step;
+                    }
+                    #else
                     float sampled_intensity;
 
                     #ifdef SHADING_NONE
@@ -573,83 +844,6 @@ void main()
                     try_sample_with_grad(INPUT_DTYPE, 3, pos_voxel, m_in, level.page_table_root, use_table, USE_TABLE_SIZE, sample_state, sampled_intensity, grad_f);
                     #endif
 
-
-                    #if NUM_CHANNELS >= 2
-                    {
-                        u8vec4 sample_colors[NUM_CHANNELS];
-                        bool additional_missing = false;
-                        bool any_found = false;
-                        if(sample_state.result == SAMPLE_RES_NOT_PRESENT) {
-                            uint64_t query_value = pack_tensor_query_value(
-                                sample_state.chunk_pos_linear, level_num);
-                            try_insert_into_hash_table(
-                                request_table.values, REQUEST_TABLE_SIZE, query_value);
-                            additional_missing = true;
-                        } else if(sample_state.result == SAMPLE_RES_FOUND) {
-                            sample_colors[0] = classify(sampled_intensity);
-                            any_found = true;
-                        } else {
-                            sample_colors[0] = u8vec4(0);
-                        }
-                        for(uint channel = 1u; channel < NUM_CHANNELS; ++channel) {
-                            uint tensor_level = channel * consts.num_levels + level_num;
-                            LOD channel_level = vol.levels[tensor_level];
-                            TensorMetaData(3) channel_metadata;
-                            channel_metadata.dimensions = channel_level.dimensions.vals;
-                            channel_metadata.chunk_size = channel_level.chunk_size.vals;
-                            vec3 channel_point = displace_point(
-                                channel, source_from_ray_point(channel_level, p_ray));
-                            vec3 channel_voxel = round(world_to_voxel(channel_point, channel_level));
-                            float[3] channel_position = from_glsl(channel_voxel);
-                            INPUT_DTYPE channel_intensity_raw;
-                            try_sample(
-                                INPUT_DTYPE,
-                                3,
-                                channel_position,
-                                channel_metadata,
-                                channel_level.page_table_root,
-                                use_table,
-                                USE_TABLE_SIZE,
-                                additional_sample_states[channel - 1u],
-                                channel_intensity_raw
-                            );
-                            if(additional_sample_states[channel - 1u].result == SAMPLE_RES_NOT_PRESENT) {
-                                uint64_t query_value = pack_tensor_query_value(
-                                    additional_sample_states[channel - 1u].chunk_pos_linear,
-                                    tensor_level
-                                );
-                                try_insert_into_hash_table(
-                                    request_table.values, REQUEST_TABLE_SIZE, query_value);
-                                // Request the other channels at this same ray position now,
-                                // rather than serializing one channel per GPU feedback round.
-                                // Nothing is composited until all required samples are resident.
-                                additional_missing = true;
-                                continue;
-                            }
-                            if(additional_sample_states[channel - 1u].result == SAMPLE_RES_OUTSIDE) {
-                                sample_colors[channel] = u8vec4(0);
-                            } else {
-                                sample_colors[channel] = classify_channel(
-                                    channel, float(channel_intensity_raw));
-                                any_found = true;
-                            }
-                        }
-                        if(additional_missing) {
-                            break;
-                        }
-                        if(!any_found) {
-                            t += step;
-                            continue;
-                        }
-                        float sample_t = t;
-                        float norm_step = step / diag;
-                        bool contributed = update_multi_channel_state(
-                            t, state_color, sample_colors, norm_step);
-                        if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
-                            ray_distance = eep.entry_distance + sample_t;
-                        }
-                    }
-                    #else
                     if(sample_state.result == SAMPLE_RES_FOUND) {
                         u8vec4 sample_col = classify(sampled_intensity);
 
@@ -693,14 +887,38 @@ void main()
                             ray_distance = eep.entry_distance + sample_t;
                         }
                     } else if(sample_state.result == SAMPLE_RES_NOT_PRESENT) {
-                        uint64_t query_value = pack_tensor_query_value(sample_state.chunk_pos_linear, level_num);
-                        try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE, query_value);
-                        break;
+                        if(!speculative) {
+                            uint64_t query_value = pack_tensor_query_value(sample_state.chunk_pos_linear, level_num);
+                            try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE, query_value);
+                            break;
+                        }
+                        // Speculative completion: composite the finest resident coarser level
+                        // (unshaded), or nothing if no level of this region is resident.
+                        float coarse_intensity;
+                        if(sample_resident_coarser(0u, level_num, p_ray, use_table, coarse_intensity)) {
+                            float sample_t = t;
+                            u8vec4 sample_col = classify(coarse_intensity);
+                            #ifdef RENDER_ISOSURFACE
+                            bool crossing =
+                                (previous_intensity < consts.isosurface_value &&
+                                 coarse_intensity >= consts.isosurface_value) ||
+                                (previous_intensity >= consts.isosurface_value &&
+                                 coarse_intensity < consts.isosurface_value);
+                            previous_intensity = coarse_intensity;
+                            bool contributed = crossing && update_isosurface_state(
+                                t, state_color, sample_col, 1.0
+                            );
+                            #else
+                            bool contributed = update_state(t, state_color, sample_col, step / diag);
+                            #endif
+                            if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
+                                ray_distance = eep.entry_distance + sample_t;
+                            }
+                        }
                     } else /*sample_state.result == SAMPLE_RES_OUTSIDE*/ {
                         // Should only happen at the border of the volume due to rounding errors
                     }
                     #endif
-
 
                     t += step;
                 }
@@ -708,6 +926,11 @@ void main()
                     t = T_DONE;
                 }
 
+                if(speculative) {
+                    // Output colour only: the persistent march state (and the first-opacity
+                    // attachment, which must reflect exact data) stays as it was.
+                    output_data.values[gID] = state_color;
+                } else {
                 state_cache.values[gID] = t;
                 state_colors.values[gID] = state_color;
                 state_previous.values[gID * NUM_CHANNELS] = previous_intensity;
@@ -724,13 +947,16 @@ void main()
                 if(t == T_DONE || state_color != u8vec4(0)) {
                     output_data.values[gID] = state_color;
                 }
+                }
             } else {
                 // The colour output can be evicted independently of retained ray state.
                 // A reconstruction dispatch must restore already finished rays as well.
                 output_data.values[gID] = state_color;
-                state_depth.values[gID] = ray_distance >= 0.0 && !isnan(ray_distance)
-                    ? ray_distance
-                    : uintBitsToFloat(0x7F800000u);
+                if(!speculative) {
+                    state_depth.values[gID] = ray_distance >= 0.0 && !isnan(ray_distance)
+                        ? ray_distance
+                        : uintBitsToFloat(0x7F800000u);
+                }
             }
         }
     }
