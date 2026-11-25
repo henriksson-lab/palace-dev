@@ -123,6 +123,16 @@ pub fn slice<D: DynDimension, T: ElementType>(
     range: Vector<D, Range>,
 ) -> Result<TensorOperator<D, T>, crate::Error> {
     let actual_range = range.zip(&input.metadata.dimensions, |r, d| r.apply(d.raw));
+    // A full-extent slice whose chunks already fit the tensor is the identity. Returning the
+    // input avoids a per-chunk device copy (and a second cached copy of every chunk).
+    let identity = actual_range
+        .iter()
+        .zip(input.metadata.dimensions.iter())
+        .zip(input.metadata.chunk_size.iter())
+        .all(|((&(from, to), d), c)| from == 0 && to == d.raw && c.raw <= d.raw);
+    if identity {
+        return Ok(input);
+    }
     let chunk_size = input
         .metadata
         .chunk_size
@@ -318,5 +328,25 @@ mod test {
             .unwrap();
             compare_tensor_fn(output, fill_expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::{dim::D2, dtypes::StaticElementType, operator::OpaqueOperator};
+
+    #[test]
+    fn full_extent_slice_is_the_input_and_a_partial_slice_is_not() {
+        let input = TensorOperator::<D2, StaticElementType<f32>>::from_vec(
+            Vector::<D2, GlobalCoordinate>::fill(GlobalCoordinate::from(4u32)),
+            vec![0.0f32; 16],
+        )
+        .unwrap();
+        let full = slice(input.clone(), Vector::from([Range::Full, Range::Full])).unwrap();
+        assert_eq!(full.chunks.op_id(), input.chunks.op_id());
+        let partial = slice(input.clone(), Vector::from([Range::Full, Range::from(1..3)])).unwrap();
+        assert_ne!(partial.chunks.op_id(), input.chunks.op_id());
+        assert_eq!(partial.metadata.dimensions.raw(), Vector::from([4u32, 2]));
     }
 }
