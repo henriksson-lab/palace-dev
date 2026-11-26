@@ -27,6 +27,8 @@ const CMD_BUF_EAGER_CYCLE_TIME: Duration = Duration::from_micros(300);
 const WAIT_TIMEOUT_GPU: Duration = Duration::from_micros(100);
 const WAIT_TIMEOUT_CPU: Duration = Duration::from_micros(100);
 const STUCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Stall limit while submitted command buffers are still executing.
+const STUCK_TIMEOUT_DEVICE_BUSY: Duration = Duration::from_secs(120);
 
 struct DataRequestItem {
     id: DataId,
@@ -691,8 +693,21 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
                         StuckState::Not => Some(std::time::Instant::now()),
                         StuckState::WaitingSince(t) => Some(t),
                     };
+                    // Submitted work still executing on a device is progress, not a stall: a
+                    // slow (e.g. software) device can legitimately run one command buffer for
+                    // longer than STUCK_TIMEOUT. Only a much longer wait counts as stuck then.
+                    let device_busy = self
+                        .data
+                        .device_contexts
+                        .values()
+                        .any(|device| device.has_waiting_command_buffers());
+                    let timeout = if device_busy {
+                        STUCK_TIMEOUT_DEVICE_BUSY
+                    } else {
+                        STUCK_TIMEOUT
+                    };
                     if let Some(stuck_time) = stuck_time {
-                        if stuck_time.elapsed() > STUCK_TIMEOUT {
+                        if stuck_time.elapsed() > timeout {
                             eprintln!("Execution appears to be stuck. Generating dependency file");
 
                             let s = bytesize::to_string(self.data.storage.size() as _, true);

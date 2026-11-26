@@ -1055,10 +1055,24 @@ impl SubmissionTracker for DeviceContext {
     }
 }
 
+impl DeviceContext {
+    /// Whether submitted command buffers are still executing (or awaiting completion polling).
+    pub(crate) fn has_waiting_command_buffers(&self) -> bool {
+        !self.waiting_command_buffers.borrow().is_empty()
+    }
+}
+
 impl Drop for DeviceContext {
     fn drop(&mut self) {
         // Try hard to release tmp_states
         self.try_submit_and_cycle_command_buffer(Duration::from_millis(0));
+        // A runtime may be discarded (e.g. after a resolve error) while the device still
+        // executes long work. Destroying resources or the device under running commands
+        // crashes the driver, and the bounded fence polling below can run out first. Let
+        // everything that was submitted finish.
+        unsafe {
+            let _ = self.functions.device_wait_idle();
+        }
         let mut tries_left = 1000;
         while !self.waiting_command_buffers.borrow().is_empty() {
             self.wait_for_cmd_buffers(Duration::from_millis(10));
