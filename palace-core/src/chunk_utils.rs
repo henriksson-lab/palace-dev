@@ -29,6 +29,11 @@ pub type FeedbackTableElement = u64;
 
 const CHUNK_INDEX_BITS: u64 = 48;
 
+/// Tensor index of a feedback entry that requests no chunk but tells the CPU that the
+/// dispatch stopped early (e.g. a per-dispatch sample bound) and must be dispatched again.
+/// Matches `FEEDBACK_CONTINUE_LEVEL` in the shaders.
+pub const FEEDBACK_CONTINUE_LEVEL: usize = 0xffff;
+
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TensorQueryValue(u64);
@@ -96,6 +101,9 @@ impl TensorQueryValue {
 pub struct ChunkFeedbackTable<'a> {
     inner: StateCacheHandle<'a>,
     pub newly_initialized: bool,
+    /// Wall time the last download waited, i.e. roughly how long the device took to finish
+    /// the work queued before it (usually the preceding dispatch).
+    last_download_wait: std::cell::Cell<std::time::Duration>,
 }
 
 impl<'a> ChunkFeedbackTable<'a> {
@@ -117,6 +125,7 @@ impl<'a> ChunkFeedbackTable<'a> {
         Self {
             inner,
             newly_initialized,
+            last_download_wait: Default::default(),
         }
     }
     // Note: a barrier is needed after clearing to make values visible
@@ -156,6 +165,7 @@ impl<'a> ChunkFeedbackTable<'a> {
         let request_table_cpu_bytes: &mut [u8] =
             bytemuck::cast_slice_mut(request_table_cpu.as_mut_slice());
         let profile_started = crate::raycast_profile::start();
+        let wait_started = std::time::Instant::now();
         unsafe {
             crate::vulkan::memory::copy_to_cpu(
                 ctx,
@@ -168,6 +178,8 @@ impl<'a> ChunkFeedbackTable<'a> {
         };
 
         crate::raycast_profile::feedback(profile_started);
+        self.last_download_wait.set(wait_started.elapsed());
+
         let to_request_linear = request_table_cpu
             .into_iter()
             .filter(|v| *v != FeedbackTableElement::max_value())
@@ -289,9 +301,25 @@ impl<'a> RequestTable<'a> {
     ) -> (RequestTableResult, bool) {
         let mut limited = false;
         if !self.0.newly_initialized && !force_reset {
-            let mut to_request_linear = self.0.download_inserted(ctx, device).await;
+            let mut to_request_linear: Vec<TensorQueryValue> =
+                self.0.download_inserted(ctx, device).await;
+            let requested_continue = to_request_linear
+                .iter()
+                .any(|query| query.level() == FEEDBACK_CONTINUE_LEVEL);
+            to_request_linear.retain(|query| query.level() != FEEDBACK_CONTINUE_LEVEL);
 
             if to_request_linear.is_empty() {
+                if requested_continue {
+                    device.with_cmd_buffer(|cmd| self.0.clear(cmd));
+                    // Nothing to load, but the march is unfinished: dispatch again unless this
+                    // budget's deadline has passed.
+                    let result = if budget_lateness(&ctx, budget).is_some() {
+                        RequestTableResult::Timeout
+                    } else {
+                        RequestTableResult::Continue
+                    };
+                    return (result, false);
+                }
                 return (RequestTableResult::Done, false);
             }
 
@@ -322,6 +350,11 @@ impl<'a> RequestTable<'a> {
 
     pub fn buffer_address(&self) -> BufferAddress {
         self.0.inner.buffer_address()
+    }
+
+    /// How long the most recent feedback download waited for the device (zero if none).
+    pub fn last_download_wait(&self) -> std::time::Duration {
+        self.0.last_download_wait.get()
     }
 }
 
@@ -367,6 +400,14 @@ impl<'a> UseTable<'a> {
 }
 
 pub struct Timeout;
+
+fn budget_lateness(ctx: &OpaqueTaskContext<'_, '_>, budget: ChunkRequestBudget) -> Option<f32> {
+    match budget {
+        ChunkRequestBudget::Interactive => ctx.past_deadline(true),
+        ChunkRequestBudget::Refinement => ctx.past_deadline(false),
+        ChunkRequestBudget::CompletePreview => ctx.past_preview_deadline(),
+    }
+}
 
 fn sort_requested_chunks(
     requests: &mut [TensorQueryValue],
@@ -552,12 +593,7 @@ pub async fn request_targets_to_page_table_with_timeout<'cref, 'inv>(
         drop(reservation);
         round_bytes += batch_bytes;
 
-        let lateness = match budget {
-            ChunkRequestBudget::Interactive => ctx.past_deadline(true),
-            ChunkRequestBudget::Refinement => ctx.past_deadline(false),
-            ChunkRequestBudget::CompletePreview => ctx.past_preview_deadline(),
-        };
-        if let Some(lateness) = lateness {
+        if let Some(lateness) = budget_lateness(ctx, budget) {
             if lateness > 2.0 {
                 *batch_size = (*batch_size / 2).max(1);
             }

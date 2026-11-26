@@ -440,10 +440,14 @@ float distance_to_box_entry(vec3 voxel, vec3 voxel_dir, TensorMetaData(3) md) {
 #endif
 
 // Speculative completion: the finest resident level coarser than `level_num` that holds the
-// sample of `channel` at ray point `p_ray`. Nothing is requested.
+// sample of `channel` at ray point `p_ray` (its index in `found_level`). Nothing is requested.
 bool sample_resident_coarser(uint channel, uint level_num, vec3 p_ray, UseTableType use_table,
-                             out float value) {
+                             out float value, out uint found_level) {
+    // Probing is read-only: recording uses (atomic hash inserts) for every probe made the
+    // speculative pass far slower than an ordinary march.
+    use_table = UseTableType(0UL);
     value = 0.0;
+    found_level = level_num;
     for(uint l = level_num + 1u; l < consts.num_levels; ++l) {
         LOD lv = vol.levels[channel * consts.num_levels + l];
         TensorMetaData(3) md;
@@ -459,6 +463,7 @@ bool sample_resident_coarser(uint channel, uint level_num, vec3 p_ray, UseTableT
             int found = lookup_const_brick(lv, md, position, use_table, table_state, is_const, const_value);
             if(found == SAMPLE_RES_FOUND && is_const) {
                 value = const_value;
+                found_level = l;
                 return true;
             }
         }
@@ -468,6 +473,7 @@ bool sample_resident_coarser(uint channel, uint level_num, vec3 p_ray, UseTableT
         try_sample(INPUT_DTYPE, 3, position, md, lv.page_table_root, use_table, USE_TABLE_SIZE, state, raw);
         if(state.result == SAMPLE_RES_FOUND) {
             value = float(raw);
+            found_level = l;
             return true;
         }
         if(state.result == SAMPLE_RES_OUTSIDE) {
@@ -476,6 +482,15 @@ bool sample_resident_coarser(uint channel, uint level_num, vec3 p_ray, UseTableT
     }
     return false;
 }
+
+// Per-dispatch work bound: `consts.max_samples` ray samples (each iterates over every composed
+// source). Constant-brick tables let rays cross empty space without stopping at missing
+// bricks; unbounded, one dispatch of a 23-source scene ran for many seconds on a software
+// device, longer than the executor's progress timeout. The CPU adapts the bound to the
+// measured dispatch time. A ray that reaches it saves its state and posts
+// FEEDBACK_CONTINUE_LEVEL so the CPU dispatches again; the best-effort speculative completion
+// simply stops there.
+#define FEEDBACK_CONTINUE_LEVEL 0xffffu
 
 void main()
 {
@@ -570,8 +585,24 @@ void main()
 #endif
 #endif
                 ChunkSampleState cbt_sample_state = init_chunk_sample_state();
+                uint speculative_samples = 0u; // samples marched by this dispatch
+                // Speculative completion continues at the coarsest level it had to fall back
+                // to (levels only coarsen along a ray), so it marches with that level's step.
+                uint speculative_level = 0u;
 
                 while(t <= t_end) {
+                    if(speculative) {
+                        // Fallback probes make speculative samples several times dearer.
+                        if(speculative_samples >= max(consts.max_samples / 4u, 4u)) {
+                            break;
+                        }
+                        level_num = max(level_num, speculative_level);
+                    } else if(speculative_samples >= consts.max_samples) {
+                        try_insert_into_hash_table(request_table.values, REQUEST_TABLE_SIZE,
+                            pack_tensor_query_value(0UL, FEEDBACK_CONTINUE_LEVEL));
+                        break;
+                    }
+                    ++speculative_samples;
                     float alpha = t/t_end;
                     float pixel_dist_x = start_pixel_dist_x * (1.0-alpha) + end_pixel_dist_x * alpha;
                     float pixel_dist_y = start_pixel_dist_y * (1.0-alpha) + end_pixel_dist_y * alpha;
@@ -777,9 +808,11 @@ void main()
                                     // Speculative completion: the finest resident coarser level
                                     // stands in; nothing is requested.
                                     float coarse_intensity;
-                                    if(sample_resident_coarser(channel, level_num, p_ray, use_table, coarse_intensity)) {
+                                    uint coarse_level;
+                                    if(sample_resident_coarser(channel, level_num, p_ray, use_table, coarse_intensity, coarse_level)) {
                                         sample_colors[channel] = classify_channel(channel, coarse_intensity);
                                         any_found = true;
+                                        speculative_level = max(speculative_level, coarse_level);
                                     } else {
                                         sample_colors[channel] = u8vec4(0);
                                     }
@@ -895,7 +928,9 @@ void main()
                         // Speculative completion: composite the finest resident coarser level
                         // (unshaded), or nothing if no level of this region is resident.
                         float coarse_intensity;
-                        if(sample_resident_coarser(0u, level_num, p_ray, use_table, coarse_intensity)) {
+                        uint coarse_level;
+                        if(sample_resident_coarser(0u, level_num, p_ray, use_table, coarse_intensity, coarse_level)) {
+                            speculative_level = max(speculative_level, coarse_level);
                             float sample_t = t;
                             u8vec4 sample_col = classify(coarse_intensity);
                             #ifdef RENDER_ISOSURFACE

@@ -1103,6 +1103,19 @@ pub fn raycast_multi_placed<E: ElementType>(
 /// device address, so this bounds per-ray state (sample arrays, previous scalars), not bindings.
 pub const MAX_RAYCAST_CHANNELS: usize = 32;
 
+/// Per-dispatch ray sample bounds (in samples times channels, see raycaster.glsl): initial and
+/// largest value, and the smallest per-ray bound.
+const INITIAL_DISPATCH_CHANNEL_SAMPLES: u32 = 256;
+const MAX_DISPATCH_CHANNEL_SAMPLES: u32 = 16384;
+const MIN_DISPATCH_SAMPLES: u32 = 4;
+/// Device time one dispatch should take; the bound is scaled by target / measured.
+const DISPATCH_TARGET: std::time::Duration = std::time::Duration::from_millis(250);
+/// Device waits longer than this are logged.
+const DISPATCH_REPORT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// LOD coarseness multiplier of the speculative preview completion pass.
+const SPECULATIVE_LOD_FACTOR: f32 = 8.0;
+
 /// Largest factor by which feedback-budget pressure may coarsen a tile's LOD choice.
 const MAX_LOD_PRESSURE: f32 = 16.0;
 
@@ -1216,6 +1229,9 @@ fn raycast_impl<E: ElementType>(
         /// using only resident bricks (the finest resident level, coarser if the wanted one
         /// is missing), write only the output colour and leave the persistent ray state alone.
         speculative: u32,
+        /// Samples each ray may march in one dispatch (see `DispatchBudget`).
+        max_samples: u32,
+        max_samples_padding: u32,
     }
 
     /// Matches `ChannelTF` in raycaster.glsl (scalar layout).
@@ -1443,6 +1459,27 @@ fn raycast_impl<E: ElementType>(
                     _ => config.lod_coarseness,
                 };
                 let mut lod_coarseness = base_lod_coarseness * *lod_pressure;
+
+                // Per-tile bound on the samples a ray marches per dispatch, adapted to the
+                // measured dispatch time (starts conservatively: a sample costs one pass over
+                // every source).
+                let max_dispatch_samples = (MAX_DISPATCH_CHANNEL_SAMPLES / **num_channels as u32)
+                    .max(MIN_DISPATCH_SAMPLES);
+                let dispatch_budget = ctx
+                    .submit(ctx.access_state_cache::<u32>(pos, "dispatch_samples", 1))
+                    .await;
+                let mut dispatch_budget = unsafe {
+                    dispatch_budget.init(|r| {
+                        crate::data::fill_uninit(
+                            r,
+                            (INITIAL_DISPATCH_CHANNEL_SAMPLES / **num_channels as u32)
+                                .clamp(MIN_DISPATCH_SAMPLES, max_dispatch_samples),
+                        );
+                    })
+                };
+                let [ref mut dispatch_budget] = &mut *dispatch_budget else {
+                    panic!("Invalid size");
+                };
 
                 let mut reset_state = matches!(progress_state.unpack(), RaycastingState::Empty)
                     || (config.quality != RaycastQuality::PreviewOnly
@@ -1834,6 +1871,7 @@ fn raycast_impl<E: ElementType>(
                     } else {
                         None
                     };
+                    let dispatch_samples = std::cell::Cell::new(*dispatch_budget);
                     let dispatch = |speculative: bool, reset_state: bool, lod_coarseness: f32| {
                         device.with_cmd_buffer(|cmd| {
                             let mut descriptors: Vec<&dyn AsDescriptors> = vec![
@@ -1863,6 +1901,8 @@ fn raycast_impl<E: ElementType>(
                                 num_levels: input.levels.len() as u32,
                                 ray_box_extent: **ray_box_extent,
                                 speculative: speculative as u32,
+                                max_samples: dispatch_samples.get(),
+                                max_samples_padding: 0,
                             };
 
                             unsafe {
@@ -1953,6 +1993,26 @@ fn raycast_impl<E: ElementType>(
                             ),
                             use_table.download_and_note_use(*ctx, device)
                         );
+                        // Keep each dispatch short on any device: the download above waited for
+                        // the preceding dispatch, so steer the per-ray sample bound by its time.
+                        let waited = request_table.last_download_wait();
+                        if waited > DISPATCH_REPORT {
+                            eprintln!(
+                                "Palace raycast: waited {:.2} s for the device ({} sources, {} samples per ray per dispatch)",
+                                waited.as_secs_f64(),
+                                **num_channels,
+                                dispatch_samples.get()
+                            );
+                        }
+                        let samples = dispatch_samples.get();
+                        // Proportional step toward DISPATCH_TARGET, at most 4x down / 2x up.
+                        let factor = (DISPATCH_TARGET.as_secs_f64()
+                            / waited.as_secs_f64().max(1e-4))
+                        .clamp(0.25, 2.0);
+                        let samples = ((samples as f64 * factor) as u32)
+                            .clamp(MIN_DISPATCH_SAMPLES, max_dispatch_samples);
+                        dispatch_samples.set(samples);
+                        *dispatch_budget = samples;
                         if budget_limited && *lod_pressure < MAX_LOD_PRESSURE {
                             *lod_pressure = (*lod_pressure * 2.0).min(MAX_LOD_PRESSURE);
                             lod_coarseness = base_lod_coarseness * *lod_pressure;
@@ -2013,7 +2073,9 @@ fn raycast_impl<E: ElementType>(
                             ),
                         ))
                         .await;
-                        dispatch(true, false, lod_coarseness);
+                        // A best-effort picture: coarser levels are likelier to be resident and
+                        // need far fewer samples, which keeps this one dispatch short.
+                        dispatch(true, false, lod_coarseness * SPECULATIVE_LOD_FACTOR);
                     }
 
                     let new_state = if config.quality == RaycastQuality::PreviewOnly {
@@ -2099,6 +2161,8 @@ mod shader_tests {
             num_levels: u32,
             ray_box_extent: Vector<D3, f32>,
             speculative: u32,
+            max_samples: u32,
+            max_samples_padding: u32,
         }
 
         Shader::new(include_str!("raycaster.glsl"))
@@ -2130,6 +2194,8 @@ mod shader_tests {
             num_levels: u32,
             ray_box_extent: Vector<D3, f32>,
             speculative: u32,
+            max_samples: u32,
+            max_samples_padding: u32,
         }
 
         for placed in [false, true] {
@@ -2170,6 +2236,8 @@ mod shader_tests {
             num_levels: u32,
             ray_box_extent: Vector<D3, f32>,
             speculative: u32,
+            max_samples: u32,
+            max_samples_padding: u32,
         }
 
         let u16_dtype = DType::scalar(crate::dtypes::ScalarType::U16);
