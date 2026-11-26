@@ -1100,8 +1100,10 @@ pub fn raycast_multi_placed<E: ElementType>(
 }
 
 /// Most channels (sources) one raycast composes. Per-channel transfer functions are reached by
-/// device address, so this bounds per-ray state (sample arrays, previous scalars), not bindings.
-pub const MAX_RAYCAST_CHANNELS: usize = 32;
+/// device address, so this bounds per-ray state (per-channel sample/table lookup states and
+/// colours in the shader, i.e. local memory), not bindings. The per-dispatch sample bound
+/// scales with the channel count, so a larger scene costs more dispatches, not longer ones.
+pub const MAX_RAYCAST_CHANNELS: usize = 64;
 
 /// Per-dispatch ray sample bounds (in samples times channels, see raycaster.glsl): initial and
 /// largest value, and the smallest per-ray bound.
@@ -2241,7 +2243,7 @@ mod shader_tests {
         }
 
         let u16_dtype = DType::scalar(crate::dtypes::ScalarType::U16);
-        for channels in [2, 3, 4, 8, 16, 32] {
+        for channels in [2, 3, 4, 8, 16, 32, MAX_RAYCAST_CHANNELS] {
             for (placed, coalesced) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 for (tables, displaced) in [(false, false), (true, false), (true, true)] {

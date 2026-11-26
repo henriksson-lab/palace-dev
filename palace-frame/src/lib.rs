@@ -1046,6 +1046,9 @@ impl PersistentFrameRenderer {
             return Err(FrameError::InvalidTransfer);
         }
         let source_started = Instant::now();
+        // Every source of one frame must stay cached while the frame is built; a smaller
+        // dataset bound would reopen (and re-list) sources of the same scene on every frame.
+        self.max_cached_datasets = self.max_cached_datasets.max(sources.len());
         let mut volumes = Vec::with_capacity(sources.len());
         let mut tables = Vec::with_capacity(sources.len());
         let mut all_hit = true;
