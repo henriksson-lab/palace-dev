@@ -27,6 +27,11 @@ const CMD_BUF_EAGER_CYCLE_TIME: Duration = Duration::from_micros(300);
 const WAIT_TIMEOUT_GPU: Duration = Duration::from_micros(100);
 const WAIT_TIMEOUT_CPU: Duration = Duration::from_micros(100);
 const STUCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Start of the error a resolve returns when it made no progress (typically because the live set
+/// of the requested frame does not fit the cache budget). Hosts match on it to tell an exhausted
+/// budget from other failures.
+pub const STALL_ERROR_PREFIX: &str = "Palace executor made no progress";
 /// Stall limit while submitted command buffers are still executing.
 const STUCK_TIMEOUT_DEVICE_BUSY: Duration = Duration::from_secs(120);
 
@@ -608,6 +613,32 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
         }
     }
 
+    /// Full storage and task-graph dump of a stalled resolve (`PALACE_DEBUG_DUMPS` only).
+    fn dump_stuck_state(&self) {
+        eprintln!("Execution appears to be stuck. Generating dependency file");
+
+        let s = bytesize::to_string(self.data.storage.size() as _, true);
+        eprintln!("Ram utilization: ({} capacity):", s,);
+        self.data.storage.print_usage();
+
+        for d in self.data.device_contexts.values() {
+            let c = d.storage.capacity();
+            let c = bytesize::to_string(c, true);
+            let a = bytesize::to_string(d.storage.allocated(), true);
+            eprintln!(
+                "VRam utilization {:?}: {}/{}, epoch {:?}",
+                d.id,
+                a,
+                c,
+                d.current_epoch()
+            );
+            d.storage.print_usage();
+        }
+        crate::task_graph::save(&self.task_graph, Path::new("task_graph.svg"));
+        crate::task_graph::save_full_detail(&self.task_graph, Path::new("task_graph_detailed.svg"));
+        crate::task_graph::save_task_stream(&self.task_graph, Path::new("hltaskeventstream.json"));
+    }
+
     fn try_resolve_implied(&mut self, root: TaskId) -> Result<(), Error> {
         self.wait_for_async_results();
 
@@ -671,12 +702,14 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
                     }
                     Poll::Ready(Err(e)) => {
                         self.register_produced_data(task_id, cache_results);
-                        println!("Execution errored {}", e);
-                        crate::task_graph::save(&self.task_graph, Path::new("task_graph.svg"));
-                        crate::task_graph::save_task_stream(
-                            &self.task_graph,
-                            Path::new("hltaskeventstream.json"),
-                        );
+                        if crate::util::debug_dumps_enabled() {
+                            println!("Execution errored {}", e);
+                            crate::task_graph::save(&self.task_graph, Path::new("task_graph.svg"));
+                            crate::task_graph::save_task_stream(
+                                &self.task_graph,
+                                Path::new("hltaskeventstream.json"),
+                            );
+                        }
                         return Err(e);
                     }
                     Poll::Pending => {
@@ -708,43 +741,35 @@ impl<'cref, 'inv> Executor<'cref, 'inv> {
                     };
                     if let Some(stuck_time) = stuck_time {
                         if stuck_time.elapsed() > timeout {
-                            eprintln!("Execution appears to be stuck. Generating dependency file");
-
-                            let s = bytesize::to_string(self.data.storage.size() as _, true);
-                            eprintln!("Ram utilization: ({} capacity):", s,);
-                            self.data.storage.print_usage();
-
-                            for d in self.data.device_contexts.values() {
-                                let c = d.storage.capacity();
-                                let c = bytesize::to_string(c, true);
-                                let a = bytesize::to_string(d.storage.allocated(), true);
-                                eprintln!(
-                                    "VRam utilization {:?}: {}/{}, epoch {:?}",
-                                    d.id,
-                                    a,
-                                    c,
-                                    d.current_epoch()
-                                );
-                                d.storage.print_usage();
+                            if crate::util::debug_dumps_enabled() {
+                                self.dump_stuck_state();
                             }
-                            crate::task_graph::save(&self.task_graph, Path::new("task_graph.svg"));
-                            crate::task_graph::save_full_detail(
-                                &self.task_graph,
-                                Path::new("task_graph_detailed.svg"),
-                            );
-                            crate::task_graph::save_task_stream(
-                                &self.task_graph,
-                                Path::new("hltaskeventstream.json"),
-                            );
+                            let vram = self
+                                .data
+                                .device_contexts
+                                .values()
+                                .map(|d| {
+                                    format!(
+                                        "{:?} VRAM {} MiB allocated of a {} MiB budget",
+                                        d.id,
+                                        d.storage.allocated() >> 20,
+                                        d.storage.capacity() >> 20
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
 
                             // A renderer used as a long-lived service must not spin forever when
                             // the requested live set cannot fit its storage budget. There is no
                             // runnable task and no external completion capable of changing this
                             // graph after the timeout; let the host discard this runtime and
                             // either retry with a fresh cache or use another renderer.
-                            return Err(std::io::Error::other(
-                                "Palace executor made no progress for five seconds; the live set may exceed its cache budget",
-                            )
+                            return Err(std::io::Error::other(format!(
+                                "{STALL_ERROR_PREFIX} for {} s; the live set may exceed its cache budget \
+                                 ({vram}; RAM {} MiB budget)",
+                                timeout.as_secs(),
+                                self.data.storage.size() >> 20,
+                            ))
                             .into());
                         } else {
                             stuck_state = StuckState::WaitingSince(stuck_time);

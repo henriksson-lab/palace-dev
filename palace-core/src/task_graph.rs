@@ -520,7 +520,7 @@ impl EventStreamNode for DataId {
 
 impl Drop for TaskGraph {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if std::thread::panicking() && crate::util::debug_dumps_enabled() {
             println!("Panic detected, exporting task graph state...");
             crate::task_graph::save(&self, Path::new("task_graph.svg"));
             crate::task_graph::save_full_detail(&self, Path::new("task_graph_detailed.svg"));

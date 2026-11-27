@@ -121,3 +121,14 @@ pub fn alloc_vec_aligned_zeroed<T: bytemuck::Zeroable>(size: usize, align_to: us
     let allocation = unsafe { std::alloc::alloc_zeroed(layout) };
     unsafe { Vec::from_raw_parts(allocation, size, size) }
 }
+
+/// Verbose diagnostics (storage dumps, task-graph SVGs written to the working directory) on a
+/// stalled or failed resolve. Off unless `PALACE_DEBUG_DUMPS` is set to a value other than `0`:
+/// a long-lived service hits these paths in normal operation (a scene larger than its cache
+/// budget) and must not flood its log or write into its working directory each time.
+pub fn debug_dumps_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("PALACE_DEBUG_DUMPS").is_some_and(|value| !value.is_empty() && value != "0")
+    })
+}

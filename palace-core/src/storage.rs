@@ -258,10 +258,17 @@ pub struct GarbageCollectId(u64);
 struct ThreadHandleDropPanic;
 impl Drop for ThreadHandleDropPanic {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if std::thread::panicking() {
             // Avoid additional panics (-> aborts) while already panicking (unwinding)
-            panic!("ThreadHandles must be returned to main thread before being dropped!");
+            return;
         }
+        if ABANDONING.with(|flag| flag.get()) {
+            // A failed resolve (e.g. a live set that did not fit the cache budget) is being torn
+            // down: tasks that were waiting for a thread-pool job legitimately still hold the
+            // handles the job sent back. Their data is never published, so dropping is safe.
+            return;
+        }
+        panic!("ThreadHandles must be returned to main thread before being dropped!");
     }
 }
 impl ThreadHandleDropPanic {
@@ -275,6 +282,15 @@ mod test {
     use super::*;
 
     #[test]
+    fn thread_handles_of_an_abandoned_resolve_may_be_dropped() {
+        // A failed resolve (e.g. a live set that does not fit the cache) drops its executor
+        // inside `abandoning`; tasks may still hold handles a thread-pool job sent back.
+        abandoning(|| drop(ThreadHandleDropPanic::default()));
+        // Outside that scope an un-returned handle is still a programming error.
+        assert!(std::panic::catch_unwind(|| drop(ThreadHandleDropPanic::default())).is_err());
+    }
+
+    #[test]
     fn test_longevity_cmp() {
         assert!(DataLongevity::Ephemeral < DataLongevity::Unstable);
         assert!(DataLongevity::Unstable < DataLongevity::Stable);
@@ -286,9 +302,10 @@ thread_local! {
 }
 
 /// Run `f` (typically dropping a runtime after it returned an error, e.g. because its live set
-/// did not fit the cache budget) with uninitialized write handles tolerated: in-flight tasks of
-/// an abandoned runtime legitimately hold handles that will never be written. Outside this
-/// scope an uninitialized handle is still a programming error and panics.
+/// did not fit the cache budget) with uninitialized write handles and un-returned thread handles
+/// tolerated: in-flight tasks of an abandoned runtime legitimately hold handles that will never
+/// be written or returned to the main thread. Outside this scope both are still programming
+/// errors and panic.
 pub fn abandoning<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {

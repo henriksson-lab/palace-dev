@@ -1154,8 +1154,11 @@ impl Storage {
         let b = bytesize::to_string(report.total_capacity_bytes, true);
         println!("allocated {}, capacity {}", a, b);
         for block in report.blocks {
-            dbg!(bytesize::to_string(block.size, true));
-            dbg!(block.allocations.len());
+            println!(
+                "block {}: {} allocations",
+                bytesize::to_string(block.size, true),
+                block.allocations.len()
+            );
         }
 
         println!("Cache: ");

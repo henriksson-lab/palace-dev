@@ -440,6 +440,8 @@ pub enum CmdBufferCycleResult {
 
 #[allow(unused)]
 pub struct DeviceContext {
+    instance: ash::Instance,
+    memory_budget_ext: bool,
     physical_device: vk::PhysicalDevice,
     physical_device_memory_properties: vk::PhysicalDeviceMemoryProperties,
     physical_device_properties: vk::PhysicalDeviceProperties,
@@ -467,7 +469,69 @@ pub struct DeviceContext {
     pub tmp_states: memory::TempStates,
 }
 
+/// Device-local memory of one device, summed over its device-local heaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceMemoryReport {
+    /// Total size of the device-local heaps.
+    pub heap_bytes: u64,
+    /// What this process may currently use (`VK_EXT_memory_budget`): the heap size less what
+    /// other processes hold, as estimated by the driver. `None` without the extension.
+    pub budget_bytes: Option<u64>,
+    /// What this process currently uses on these heaps. `None` without the extension.
+    pub usage_bytes: Option<u64>,
+}
+
+impl DeviceMemoryReport {
+    /// Bytes this process could still allocate before reaching its budget (heap size without the
+    /// extension, which knows nothing about other processes).
+    pub fn available_bytes(&self) -> u64 {
+        match (self.budget_bytes, self.usage_bytes) {
+            (Some(budget), Some(usage)) => budget.saturating_sub(usage),
+            _ => self.heap_bytes,
+        }
+    }
+}
+
 impl DeviceContext {
+    /// Current device-local memory budget and usage of this device.
+    pub fn memory_report(&self) -> DeviceMemoryReport {
+        let heaps = &self.physical_device_memory_properties.memory_heaps
+            [..self.physical_device_memory_properties.memory_heap_count as usize];
+        let local = |index: usize| heaps[index].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let heap_bytes = (0..heaps.len())
+            .filter(|&i| local(i))
+            .map(|i| heaps[i].size)
+            .sum();
+        if !self.memory_budget_ext {
+            return DeviceMemoryReport {
+                heap_bytes,
+                budget_bytes: None,
+                usage_bytes: None,
+            };
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // Safety: the physical device belongs to this instance, and the chained structure is
+        // valid because the device reports VK_EXT_memory_budget.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.physical_device, &mut props2)
+        };
+        let budget_bytes = (0..heaps.len())
+            .filter(|&i| local(i))
+            .map(|i| budget.heap_budget[i])
+            .sum();
+        let usage_bytes = (0..heaps.len())
+            .filter(|&i| local(i))
+            .map(|i| budget.heap_usage[i])
+            .sum();
+        DeviceMemoryReport {
+            heap_bytes,
+            budget_bytes: Some(budget_bytes),
+            usage_bytes: Some(usage_bytes),
+        }
+    }
+
     pub fn new(
         id: DeviceId,
         instance: &ash::Instance,
@@ -529,7 +593,7 @@ impl DeviceContext {
                 .push_next(&mut enabled_features_13);
             let device = instance
                 .create_device(physical_device, &create_info, None)
-                .expect("Device creation failed.");
+                .map_err(|error| format!("Vulkan device creation failed: {error}"))?;
 
             let debug_utils_ext = debug_utils::Device::new(instance, &device);
             let push_descriptor_ext = push_descriptor::Device::new(instance, &device);
@@ -612,7 +676,13 @@ impl DeviceContext {
 
             let storage = crate::storage::gpu::Storage::new(id, allocator);
 
+            let memory_budget_ext = device_extension_props
+                .iter()
+                .any(|p| strcmp(ash::ext::memory_budget::NAME.as_ptr(), p.extension_name.as_ptr()));
+
             Ok(DeviceContext {
+                instance: instance.clone(),
+                memory_budget_ext,
                 physical_device,
                 physical_device_memory_properties,
                 physical_device_properties,

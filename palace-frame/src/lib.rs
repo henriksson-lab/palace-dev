@@ -465,6 +465,17 @@ impl PersistentRefineResult {
     }
 }
 
+pub use palace_core::runtime::STALL_ERROR_PREFIX;
+pub use palace_core::vulkan::DeviceMemoryReport;
+
+/// GPU memory of one device as seen by a [`PersistentFrameRenderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuMemoryState {
+    pub device: DeviceMemoryReport,
+    pub cache_budget_bytes: u64,
+    pub cache_allocated_bytes: u64,
+}
+
 /// Work admitted for one interactive Palace pass. A remote server uses a short budget while the
 /// camera moves and a longer, still interruptible budget after it settles. Depth is read back
 /// only when a consumer actually needs a paired surface.
@@ -573,6 +584,21 @@ impl PersistentFrameRenderer {
     /// snapshot this around a render and attribute the delta to their immutable scene revision.
     pub fn transfer_stats(&self) -> palace_core::vulkan::memory::TransferStats {
         self.runtime.transfer_stats()
+    }
+
+    /// Device memory and GPU cache state of every admitted device: the driver's budget/usage
+    /// report, this renderer's cache budget and what the cache currently holds.
+    pub fn gpu_memory(&self) -> Vec<GpuMemoryState> {
+        self.runtime
+            .vulkan
+            .device_contexts()
+            .values()
+            .map(|device| GpuMemoryState {
+                device: device.memory_report(),
+                cache_budget_bytes: device.storage.capacity(),
+                cache_allocated_bytes: device.storage.allocated(),
+            })
+            .collect()
     }
 
     /// Create a renderer with Palace-managed CPU and GPU storage budgets.
