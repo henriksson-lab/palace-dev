@@ -466,7 +466,7 @@ fn absent_chunk_values(
 }
 
 /// Present shards whose indexes a constant table reads (in parallel, a few hundred bytes each).
-const MAX_SHARD_INDEXES_PER_TABLE: usize = 16384;
+const MAX_SHARD_INDEXES_PER_TABLE: usize = 4096;
 const SHARD_INDEX_READ_THREADS: usize = 32;
 
 fn ravel(indices: &[u64], shape: &[u64]) -> usize {
