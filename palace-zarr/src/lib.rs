@@ -31,11 +31,21 @@ use palace_core::{
     Error,
 };
 use zarrs::{
-    array::{codec::ZstdCodec, Array, ArrayBuilder, ArrayError, DataType, FillValue},
+    array::{
+        codec::{
+            array_to_bytes::sharding::ShardingIndexLocation, CodecOptions,
+            ShardingCodecConfiguration, ZstdCodec,
+        },
+        Array, ArrayBuilder, ArrayBytes, ArrayError, ArrayShardedExt, ArrayShardedReadableExt,
+        ArrayShardedReadableExtCache, DataType, FillValue,
+    },
     filesystem::FilesystemStore,
     group::Group,
     node::{Node, NodePath},
-    storage::{ListableStorageTraits, ReadableStorageTraits, StorePrefix, WritableStorageTraits},
+    storage::{
+        byte_range::ByteRange, ListableStorageTraits, ReadableStorageTraits, StoreKey, StorePrefix,
+        WritableStorageTraits,
+    },
 };
 
 const SPACING_KEY: &str = "spacing_us";
@@ -142,6 +152,103 @@ pub struct ZarrSourceStateInner {
     store: Arc<dyn ZarrReadStorage>,
     path: PathBuf,
     dtype: DType,
+    /// Present for `sharding_indexed` arrays, whose Palace chunks are the inner chunks.
+    shards: Option<ShardReader>,
+}
+
+/// Number of independently locked shard-index caches of one sharded array. Zarrs reads a shard's
+/// index while holding its cache lock, so a single cache would serialise all cold index reads.
+const SHARD_INDEX_CACHE_STRIPES: usize = 64;
+/// Cached shard indexes per stripe before the stripe is cleared (bounds memory: one entry holds
+/// the decoded index, 16 bytes per inner chunk, plus a small decoder).
+const SHARD_INDEX_CACHE_STRIPE_CAPACITY: usize = 1024;
+
+/// Reads the inner chunks of a sharded array, which are the Palace chunks: each shard's index is
+/// read once and cached, and a chunk read fetches and decodes only that inner chunk's bytes.
+/// Inner chunks marked empty in the index and chunks of absent shards read as the fill value
+/// without further I/O.
+struct ShardReader {
+    stripes: Vec<ArrayShardedReadableExtCache>,
+    /// Inner chunks per shard along each dimension.
+    inner_per_shard: Vec<u64>,
+}
+
+impl ShardReader {
+    fn new(array: &Array<dyn ZarrReadStorage>) -> Result<Option<Self>, Error> {
+        if !array.is_sharded() {
+            return Ok(None);
+        }
+        let inner = array
+            .effective_inner_chunk_shape()
+            .ok_or("sharded array without an inner chunk shape")?;
+        let nd = array.dimensionality();
+        let shard = zarrs::array::chunk_shape_to_array_shape(
+            &array
+                .chunk_shape(vec![0; nd].as_slice())
+                .map_err(|e| format!("shard shape: {e}"))?,
+        );
+        let inner_per_shard = shard
+            .iter()
+            .zip(inner.as_slice())
+            .map(|(shard, inner)| {
+                let inner = inner.get();
+                (shard % inner == 0)
+                    .then_some(shard / inner)
+                    .ok_or_else(|| format!("shard shape {shard:?} is not a multiple of inner chunk shape {inner}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let stripes = (0..SHARD_INDEX_CACHE_STRIPES)
+            .map(|_| ArrayShardedReadableExtCache::new(array))
+            .collect();
+        Ok(Some(Self {
+            stripes,
+            inner_per_shard,
+        }))
+    }
+
+    fn shard_of(&self, inner_chunk: &[u64]) -> Vec<u64> {
+        inner_chunk
+            .iter()
+            .zip(&self.inner_per_shard)
+            .map(|(i, n)| i / n)
+            .collect()
+    }
+
+    fn stripe(&self, inner_chunk: &[u64]) -> &ArrayShardedReadableExtCache {
+        let hash = self
+            .shard_of(inner_chunk)
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, i| {
+                (h ^ i).wrapping_mul(0x0100_0000_01b3)
+            });
+        let stripe = &self.stripes[(hash % self.stripes.len() as u64) as usize];
+        if stripe.len() >= SHARD_INDEX_CACHE_STRIPE_CAPACITY {
+            stripe.clear();
+        }
+        stripe
+    }
+
+    fn retrieve<'a>(
+        &self,
+        array: &'a Array<dyn ZarrReadStorage>,
+        inner_chunk: &[u64],
+    ) -> Result<ArrayBytes<'a>, ArrayError> {
+        array.retrieve_inner_chunk_opt(
+            self.stripe(inner_chunk),
+            inner_chunk,
+            &CodecOptions::default(),
+        )
+    }
+}
+
+impl ZarrSourceStateInner {
+    /// The decoded bytes of one Palace chunk (a whole chunk, or an inner chunk if sharded).
+    fn retrieve_chunk_bytes(&self, chunk_pos: &[u64]) -> Result<ArrayBytes<'_>, ArrayError> {
+        match &self.shards {
+            Some(shards) => shards.retrieve(&self.array, chunk_pos),
+            None => self.array.retrieve_chunk(chunk_pos),
+        }
+    }
 }
 
 /// Per-chunk constant table of one Zarr array: see [`open_lod_with_absent_chunk_tables`].
@@ -274,33 +381,220 @@ fn present_chunk_keys(
 
 /// Table values in Palace chunk-index order: `fill` for chunks absent from the store,
 /// `MARKER_NOT_CONST_BITS` for present chunks and chunks whose presence is unknown.
+///
+/// For a sharded array (whose Palace chunks are inner chunks) an inner chunk is absent when its
+/// shard is absent or when the shard index marks it empty. Shard indexes are only read when the
+/// array has at most [`MAX_SHARD_INDEXES_PER_TABLE`] present shards; otherwise inner chunks of
+/// present shards are reported as not constant (they still read cheaply as fill when empty).
 fn absent_chunk_values(
     metadata: &TensorMetaData<DDyn>,
     array: &Array<dyn ZarrReadStorage>,
     store: &Arc<dyn ZarrReadStorage>,
+    shards: Option<&ShardReader>,
     fill: f32,
 ) -> Vec<f32> {
     let not_const = f32::from_bits(palace_core::operators::const_chunks::MARKER_NOT_CONST_BITS);
     let dim_in_chunks = metadata.dimension_in_chunks();
     let mut values = vec![not_const; dim_in_chunks.hmul()];
     let present = present_chunk_keys(array, store);
+    let exists = |key: &StoreKey| match &present {
+        Some(present) => Some(present.contains(key.as_str())),
+        None => store.size_key(key).ok().map(|size| size.is_some()),
+    };
+    let Some(shards) = shards else {
+        for coordinates in dim_in_chunks
+            .iter()
+            .map(|n| 0..n.raw)
+            .multi_cartesian_product()
+        {
+            let zarr_pos = coordinates.iter().map(|c| *c as u64).collect::<Vec<_>>();
+            if exists(&array.chunk_key(&zarr_pos)) == Some(false) {
+                let chunk_pos = Vector::<DDyn, u32>::try_from(coordinates).unwrap().chunk();
+                values[metadata.chunk_index(&chunk_pos).raw() as usize] = fill;
+            }
+        }
+        return values;
+    };
+
+    // Shard presence, then (for few enough present shards) their indexes.
+    let shard_grid = array.chunk_grid_shape().unwrap_or_default();
+    let mut shard_state = std::collections::HashMap::<Vec<u64>, Option<Vec<bool>>>::new();
+    let mut present_shards = Vec::new();
+    for shard in shard_grid.iter().map(|n| 0..*n).multi_cartesian_product() {
+        match exists(&array.chunk_key(&shard)) {
+            Some(false) => {
+                shard_state.insert(shard, Some(Vec::new()));
+            }
+            Some(true) => present_shards.push(shard),
+            None => {}
+        }
+    }
+    if let Some(layout) = ShardIndexLayout::new(array) {
+        if present_shards.len() <= MAX_SHARD_INDEXES_PER_TABLE {
+            for (shard, empty) in read_shard_empty_masks(array, store, &layout, present_shards) {
+                shard_state.insert(shard, empty);
+            }
+        }
+    }
+
+    let inner_per_shard = &shards.inner_per_shard;
     for coordinates in dim_in_chunks
         .iter()
         .map(|n| 0..n.raw)
         .multi_cartesian_product()
     {
-        let zarr_pos = coordinates.iter().map(|c| *c as u64).collect::<Vec<_>>();
-        let key = array.chunk_key(&zarr_pos);
-        let exists = match &present {
-            Some(present) => Some(present.contains(key.as_str())),
-            None => store.size_key(&key).ok().map(|size| size.is_some()),
+        let inner = coordinates.iter().map(|c| *c as u64).collect::<Vec<_>>();
+        let empty = match shard_state.get(&shards.shard_of(&inner)) {
+            // Absent shard.
+            Some(Some(mask)) if mask.is_empty() => true,
+            Some(Some(mask)) => {
+                let within = inner
+                    .iter()
+                    .zip(inner_per_shard)
+                    .map(|(i, n)| i % n)
+                    .collect::<Vec<_>>();
+                mask[ravel(&within, inner_per_shard)]
+            }
+            _ => false,
         };
-        if exists == Some(false) {
+        if empty {
             let chunk_pos = Vector::<DDyn, u32>::try_from(coordinates).unwrap().chunk();
             values[metadata.chunk_index(&chunk_pos).raw() as usize] = fill;
         }
     }
     values
+}
+
+/// Present shards whose indexes a constant table reads (in parallel, a few hundred bytes each).
+const MAX_SHARD_INDEXES_PER_TABLE: usize = 16384;
+const SHARD_INDEX_READ_THREADS: usize = 32;
+
+fn ravel(indices: &[u64], shape: &[u64]) -> usize {
+    indices
+        .iter()
+        .zip(shape)
+        .fold(0u64, |acc, (i, n)| acc * n + i) as usize
+}
+
+/// Byte layout of a shard index that this crate can read without zarrs' private decoder: the
+/// `bytes` codec optionally followed by `crc32c`, at the start or the end of the shard.
+struct ShardIndexLayout {
+    inner_chunks: usize,
+    little_endian: bool,
+    checksum: bool,
+    at_end: bool,
+}
+
+impl ShardIndexLayout {
+    fn new(array: &Array<dyn ZarrReadStorage>) -> Option<Self> {
+        if !array.is_exclusively_sharded() {
+            return None;
+        }
+        let metadata = array.codecs().array_to_bytes_codec().create_metadata()?;
+        let ShardingCodecConfiguration::V1(config) = metadata.to_configuration().ok()?;
+        let nd = array.dimensionality();
+        let shard = zarrs::array::chunk_shape_to_array_shape(&array.chunk_shape(&vec![0; nd]).ok()?);
+        let inner_chunks = shard
+            .iter()
+            .zip(config.chunk_shape.as_slice())
+            .map(|(s, i)| s / i.get())
+            .product::<u64>() as usize;
+        let mut little_endian = None;
+        let mut checksum = false;
+        for (position, codec) in config.index_codecs.iter().enumerate() {
+            match (position, codec.name()) {
+                (0, "bytes") => {
+                    let endian = codec
+                        .configuration()
+                        .and_then(|c| c.get("endian"))
+                        .and_then(|e| e.as_str());
+                    little_endian = Some(endian != Some("big"));
+                }
+                (1, "crc32c") => checksum = true,
+                _ => return None,
+            }
+        }
+        Some(Self {
+            inner_chunks,
+            little_endian: little_endian?,
+            checksum,
+            at_end: config.index_location == ShardingIndexLocation::End,
+        })
+    }
+
+    fn encoded_len(&self) -> u64 {
+        self.inner_chunks as u64 * 16 + if self.checksum { 4 } else { 0 }
+    }
+
+    /// Per inner chunk (C order within the shard): whether the index marks it empty. `None` if
+    /// the index is malformed.
+    fn empty_mask(&self, encoded: &[u8]) -> Option<Vec<bool>> {
+        if encoded.len() as u64 != self.encoded_len() {
+            return None;
+        }
+        let (index, crc) = encoded.split_at(self.inner_chunks * 16);
+        if self.checksum && crc32c::crc32c(index).to_le_bytes() != crc {
+            return None;
+        }
+        let word = |bytes: &[u8]| {
+            let bytes: [u8; 8] = bytes.try_into().unwrap();
+            if self.little_endian {
+                u64::from_le_bytes(bytes)
+            } else {
+                u64::from_be_bytes(bytes)
+            }
+        };
+        Some(
+            index
+                .chunks_exact(16)
+                .map(|entry| word(&entry[..8]) == u64::MAX && word(&entry[8..]) == u64::MAX)
+                .collect(),
+        )
+    }
+}
+
+/// Empty-inner-chunk masks of the given shards; an absent shard (deleted since listing) gets an
+/// empty mask, meaning entirely fill, and an unreadable index gets `None`.
+fn read_shard_empty_masks(
+    array: &Array<dyn ZarrReadStorage>,
+    store: &Arc<dyn ZarrReadStorage>,
+    layout: &ShardIndexLayout,
+    shards: Vec<Vec<u64>>,
+) -> Vec<(Vec<u64>, Option<Vec<bool>>)> {
+    let range = if layout.at_end {
+        ByteRange::Suffix(layout.encoded_len())
+    } else {
+        ByteRange::FromStart(0, Some(layout.encoded_len()))
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let shards = &shards;
+    let read = |shard: &Vec<u64>| {
+        let mask = match store.get_partial_values_key(&array.chunk_key(shard), &[range]) {
+            Ok(None) => Some(Vec::new()),
+            Ok(Some(bytes)) => bytes.first().and_then(|b| layout.empty_mask(b)),
+            Err(_) => None,
+        };
+        (shard.clone(), mask)
+    };
+    std::thread::scope(|scope| {
+        let workers = (0..SHARD_INDEX_READ_THREADS.min(shards.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(shard) = shards.get(i) else { break };
+                        out.push(read(shard));
+                    }
+                    out
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    })
 }
 
 fn lod_with_tables(
@@ -383,16 +677,35 @@ impl ZarrSourceState {
     ) -> Result<Self, Error> {
         let dimensions = from_zarr_pos(array.shape()).global();
         let nd = dimensions.len();
-        let num_chunks = from_zarr_pos(&array.chunk_grid_shape().unwrap()).chunk();
+        let shards = ShardReader::new(&array)?;
 
         // This is pretty ugly: Zarr seems to support irregular grids where each chunk can have a
         // different dimension. We don't, however. So we first assume that the grid is regular and
         // then perform a sanity check against the dimension_in_chunks. Since will not catch all
         // cases, however. We may crash when fetching chunks from such an array later, but I don't
         // know a better solution for now.
-        let chunk_size: Vec<u64> = zarrs::array::chunk_shape_to_array_shape(
-            &array.chunk_shape(vec![0; nd].as_slice()).unwrap(),
-        );
+        //
+        // A sharded array is chunked by its inner chunks: a shard usually spans several channels
+        // and far more voxels than one brick should, while inner chunks can be read on their own.
+        let (num_chunks, chunk_size) = if shards.is_some() {
+            let inner = array
+                .effective_inner_chunk_shape()
+                .ok_or("sharded array without an inner chunk shape")?;
+            (
+                array
+                    .inner_chunk_grid_shape()
+                    .ok_or("sharded array without an inner chunk grid")?,
+                zarrs::array::chunk_shape_to_array_shape(&inner),
+            )
+        } else {
+            (
+                array.chunk_grid_shape().unwrap(),
+                zarrs::array::chunk_shape_to_array_shape(
+                    &array.chunk_shape(vec![0; nd].as_slice()).unwrap(),
+                ),
+            )
+        };
+        let num_chunks = from_zarr_pos(&num_chunks).chunk();
         let chunk_size = from_zarr_pos(&chunk_size).local();
 
         let metadata = TensorMetaData {
@@ -433,10 +746,12 @@ impl ZarrSourceState {
                 store,
                 path,
                 dtype,
+                shards,
             }
             .into(),
         })
     }
+
 
     /// The array's fill value as the f32 the raycaster classifies, if representable.
     fn fill_value_f32(&self) -> Option<f32> {
@@ -497,6 +812,7 @@ impl ZarrSourceState {
                     let metadata = &this.inner.metadata;
                     let array = &this.inner.array;
                     let store = &this.inner.store;
+                    let shards = this.inner.shards.as_ref();
                     let elements = metadata.dimension_in_chunks().hmul();
                     for position in positions {
                         let mut out = ctx
@@ -504,7 +820,7 @@ impl ZarrSourceState {
                             .await;
                         let out_data = &mut *out;
                         ctx.submit(ctx.spawn_compute(move || {
-                            let values = absent_chunk_values(metadata, array, store, fill);
+                            let values = absent_chunk_values(metadata, array, store, shards, fill);
                             palace_core::data::write_slice_uninit(out_data, &values);
                         }))
                         .await;
@@ -540,12 +856,12 @@ impl ZarrSourceState {
                                 *ctx,
                                 |(chunk_handle, chunk_id)| {
                                     let chunk_handle = chunk_handle.into_thread_handle();
-                                    let array = &this.inner.array;
+                                    let source = &*this.inner;
                                     ctx.spawn_compute(move || {
                                         let chunk_data = chunk_handle.data();
                                         let chunk_pos = metadata.chunk_pos_from_index(chunk_id);
-                                        let bytes = array
-                                            .retrieve_chunk(
+                                        let bytes = source
+                                            .retrieve_chunk_bytes(
                                                 to_zarr_pos(&chunk_pos).inner().as_slice(),
                                             )?
                                             .into_fixed()?;
@@ -577,12 +893,11 @@ impl ZarrSourceState {
                                 })
                                 .then_req(*ctx, |(staging_buf, (chunk_handle, chunk_id))| {
                                     let chunk_handle = chunk_handle.into_thread_handle();
-                                    let array = &this.inner.array;
-
+                                    let source = &*this.inner;
                                     ctx.spawn_compute(move || {
                                         let chunk_pos = metadata.chunk_pos_from_index(chunk_id);
-                                        let bytes = array
-                                            .retrieve_chunk(
+                                        let bytes = source
+                                            .retrieve_chunk_bytes(
                                                 to_zarr_pos(&chunk_pos).inner().as_slice(),
                                             )?
                                             .into_fixed()?;
@@ -1006,7 +1321,7 @@ mod tests {
         let array = Array::open(Arc::clone(&store), "/0").unwrap();
         let state = ZarrSourceState::from_array(root.clone(), array, Arc::clone(&store)).unwrap();
         assert_eq!(state.fill_value_f32(), Some(7.0));
-        let values = absent_chunk_values(&state.inner.metadata, &state.inner.array, &state.inner.store, 7.0);
+        let values = absent_chunk_values(&state.inner.metadata, &state.inner.array, &state.inner.store, None, 7.0);
         assert_eq!(values.len(), 12);
         let metadata = &state.inner.metadata;
         let mut not_const = 0;
@@ -1028,6 +1343,148 @@ mod tests {
             }
         }
         assert_eq!(not_const, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A TCZYX array with shards spanning all channels: Palace chunks are the inner chunks, an
+    /// inner chunk reads only its own (channel's) voxels, edge chunks keep the full chunk size,
+    /// and the constant table marks absent shards and index-empty inner chunks as fill.
+    #[test]
+    fn sharded_arrays_are_chunked_by_inner_chunks() {
+        use zarrs::array::codec::array_to_bytes::sharding::ShardingCodecBuilder;
+        use zarrs::array_subset::ArraySubset;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("palace-zarr-sharded-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("zarr.json"),
+            r#"{"zarr_format":3,"node_type":"group","attributes":{"ome":{"version":"0.5","multiscales":[{"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1.0,1.0,2.0,1.0,1.0]}]}]}]}}}"#,
+        )
+        .unwrap();
+
+        // Shape [1, 3, 10, 12, 12]; shards [1, 3, 8, 8, 8] of inner chunks [1, 1, 4, 4, 4].
+        let shape = [1u64, 3, 10, 12, 12];
+        let value = |c: u64, z: u64, y: u64, x: u64| -> u16 {
+            // Data only in shard (0,0,0,0,0), channels 0 and 2, x in 4..8.
+            if c != 1 && z < 8 && y < 8 && (4..8).contains(&x) {
+                (1 + c * 2000 + z * 144 + y * 12 + x) as u16
+            } else {
+                0
+            }
+        };
+        {
+            let store = Arc::new(FilesystemStore::new(&root).unwrap());
+            let mut sharding =
+                ShardingCodecBuilder::new(vec![1u64, 1, 4, 4, 4].try_into().unwrap());
+            sharding.bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(3, false))]);
+            let array = ArrayBuilder::new(
+                shape.to_vec(),
+                DataType::UInt16,
+                vec![1u64, 3, 8, 8, 8].try_into().unwrap(),
+                FillValue::from(0u16),
+            )
+            .array_to_bytes_codec(Arc::new(sharding.build()))
+            .build(store, "/0")
+            .unwrap();
+            array.store_metadata().unwrap();
+            let mut data = Vec::new();
+            for c in 0..shape[1] {
+                for z in 0..shape[2] {
+                    for y in 0..shape[3] {
+                        for x in 0..shape[4] {
+                            data.push(value(c, z, y, x));
+                        }
+                    }
+                }
+            }
+            array
+                .store_array_subset_elements(&ArraySubset::new_with_shape(shape.to_vec()), &data)
+                .unwrap();
+        }
+        // Only the one shard holding data is written.
+        assert!(root.join("0/c/0/0/0/0/0").exists());
+        assert!(!root.join("0/c/0/0/1/0/0").exists());
+
+        let (lod, tables) =
+            open_lod_with_absent_chunk_tables(root.clone(), "/level".into()).unwrap();
+        assert_eq!(lod.levels.len(), 1);
+        let level = &lod.levels[0];
+        assert_eq!(level.metadata.chunk_size.raw().iter().copied().collect::<Vec<_>>(), vec![1, 1, 4, 4, 4]);
+        assert_eq!(level.metadata.dimension_in_chunks().raw().iter().copied().collect::<Vec<_>>(), vec![1, 3, 3, 3, 3]);
+        let table = tables[0].as_ref().expect("uint16 fill value has a table");
+        assert_eq!(table.metadata.dimensions.raw().iter().copied().collect::<Vec<_>>(), vec![1, 3, 3, 3, 3]);
+
+        let store = open_storage_for_read(&root).unwrap();
+        let array = Array::open(Arc::clone(&store), "/0").unwrap();
+        let state = ZarrSourceState::from_array(root.clone(), array, Arc::clone(&store)).unwrap();
+        let inner = &state.inner;
+        assert!(inner.shards.is_some());
+
+        // Every inner chunk reads as exactly its own voxels, including partial edge chunks.
+        for c in 0..3u64 {
+            for iz in 0..3u64 {
+                for iy in 0..3u64 {
+                    for ix in 0..3u64 {
+                        let bytes = inner.retrieve_chunk_bytes(&[0, c, iz, iy, ix]).unwrap();
+                        let bytes = bytes.into_fixed().unwrap();
+                        assert_eq!(bytes.len(), 4 * 4 * 4 * 2);
+                        let mut i = 0;
+                        for z in iz * 4..iz * 4 + 4 {
+                            for y in iy * 4..iy * 4 + 4 {
+                                for x in ix * 4..ix * 4 + 4 {
+                                    let expected = if z < shape[2] && y < shape[3] && x < shape[4] {
+                                        value(c, z, y, x)
+                                    } else {
+                                        0
+                                    };
+                                    let got = u16::from_ne_bytes([bytes[i], bytes[i + 1]]);
+                                    assert_eq!(got, expected, "c{c} z{z} y{y} x{x}");
+                                    i += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The shard holding data had its index read once and cached.
+        let cached: usize = inner.shards.as_ref().unwrap().stripes.iter().map(|s| s.len()).sum();
+        assert!(cached >= 1 && cached <= 8, "{cached} cached shard indexes");
+
+        let values = absent_chunk_values(
+            &inner.metadata,
+            &inner.array,
+            &inner.store,
+            inner.shards.as_ref(),
+            0.0,
+        );
+        let mut not_const = 0;
+        for c in 0..3u32 {
+            for iz in 0..3u32 {
+                for iy in 0..3u32 {
+                    for ix in 0..3u32 {
+                        let position = Vector::<DDyn, u32>::try_from(vec![0, c, iz, iy, ix])
+                            .unwrap()
+                            .chunk();
+                        let value = values[inner.metadata.chunk_index(&position).raw() as usize];
+                        if c != 1 && iz < 2 && iy < 2 && ix == 1 {
+                            assert_eq!(
+                                value.to_bits(),
+                                palace_core::operators::const_chunks::MARKER_NOT_CONST_BITS
+                            );
+                            not_const += 1;
+                        } else {
+                            assert_eq!(value, 0.0, "c{c} z{iz} y{iy} x{ix}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(not_const, 8);
         fs::remove_dir_all(root).unwrap();
     }
 }
