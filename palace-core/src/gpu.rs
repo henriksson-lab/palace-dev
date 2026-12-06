@@ -6635,7 +6635,7 @@ fn main(@builtin(global_invocation_id) id:vec3u, @builtin(num_workgroups) groups
   let ray=scene_ray(pixel);
   let origin=ray.origin; let direction=ray.direction;
   let near=ray.near; let far=ray.far; let step_size=bitcast<f32>(p.step_bits);
-  var surface_distance=bitcast<f32>(0x7f800000u); var surface_colour=0xff000000u;
+  var surface_distance=3.0e38; var surface_colour=0xff000000u;
   if((metadata[3u]&2u)==0u) {
     let base=select(pixels*8u,32u,(metadata[3u]&1u)!=0u)+pixel*2u;
     surface_distance=bitcast<f32>(rays[base]); surface_colour=rays[base+1u];
