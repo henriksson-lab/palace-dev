@@ -10,6 +10,12 @@ struct Params { dims:vec4u, bins:vec4u, origin:vec4f, forward:vec4f, right:vec4f
 @group(0) @binding(6) var<uniform> p:Params;
 @group(0) @binding(7) var<storage,read_write> winners:array<atomic<u32>>;
 @group(0) @binding(8) var<storage,read> mesh_data:array<u32>;
+// Depth keys are the bits of finite, non-negative distances, so they order like the distances
+// and below NO_HIT_KEY (the f32::INFINITY pattern), which marks both an empty depth key and a
+// coverage miss. No float infinity is ever formed or compared: Tint rejects a constant-evaluated
+// one and WGSL lets implementations assume none at runtime.
+const NO_HIT_KEY:u32=0x7f800000u;
+const MAX_FINITE:f32=3.402823466e38;
 fn annotation_count()->u32{return p.limits.y;}
 fn is_mesh(i:u32)->bool{return i>=annotation_count();}
 fn mesh_face(i:u32)->u32{return i-annotation_count();}
@@ -23,7 +29,7 @@ fn annotation_vertex(base:u32)->vec3f{return vec3f(bitcast<f32>(source[base]),bi
 fn mesh_vertex(index:u32)->vec3f{let base=index*6u;return vec3f(bitcast<f32>(mesh_data[base]),bitcast<f32>(mesh_data[base+1u]),bitcast<f32>(mesh_data[base+2u]));}
 fn mesh_normal(index:u32)->vec3f{let base=index*6u+3u;return vec3f(bitcast<f32>(mesh_data[base]),bitcast<f32>(mesh_data[base+1u]),bitcast<f32>(mesh_data[base+2u]));}
 fn primitive_vertex(i:u32,k:u32)->vec3f{if(is_mesh(i)){return mesh_vertex(mesh_face_word(i,k));}return annotation_vertex(i*13u+4u+k*3u);}
-fn finite(v:vec3f)->bool{return all(abs(v)<=vec3f(3.402823466e38));}
+fn finite(v:vec3f)->bool{return all(abs(v)<=vec3f(MAX_FINITE));}
 fn project(v:vec3f)->vec4f {
  let d=v-p.origin.xyz;let z=dot(d,p.forward.xyz);if(z<=0.000001){return vec4f(0.);}
  let aspect=f32(p.dims.x)/f32(p.dims.y);
@@ -32,7 +38,7 @@ fn project(v:vec3f)->vec4f {
 }
 @compute @workgroup_size(8,8) fn clear(@builtin(global_invocation_id) id:vec3u) {
  if(id.y==0u && id.x<5u){atomicStore(&counters[id.x],0u);}
- if(all(id.xy<p.dims.xy)){let at=id.y*p.dims.x+id.x;for(var lane=0u;lane<2u;lane++){let slot=at+lane*p.dims.x*p.dims.y;atomicStore(&depth_keys[slot],0x7f800000u);atomicStore(&winners[slot],0xffffffffu);}}
+ if(all(id.xy<p.dims.xy)){let at=id.y*p.dims.x+id.x;for(var lane=0u;lane<2u;lane++){let slot=at+lane*p.dims.x*p.dims.y;atomicStore(&depth_keys[slot],NO_HIT_KEY);atomicStore(&winners[slot],0xffffffffu);}}
 }
 fn reserve(counter:u32,amount:u32,limit:u32,flag:u32)->u32 {
  // A rejected reservation may overshoot once per admitted primitive, then return.
@@ -74,7 +80,7 @@ fn reserve(counter:u32,amount:u32,limit:u32,flag:u32)->u32 {
   }
   var floor_radius=select(1.5,1.,kind==2u);if((flags&256u)!=0u){floor_radius=6.;}radius=max(radius,floor_radius);
  }
- if(!finite(a.xyz)||!finite(b.xyz)||!finite(c.xyz)||!(radius>=0. && radius<=3.402823466e38)){atomicOr(&counters[1],8u);return;}
+ if(!finite(a.xyz)||!finite(b.xyz)||!finite(c.xyz)||!(radius>=0. && radius<=MAX_FINITE)){atomicOr(&counters[1],8u);return;}
  let lo=min(a.xy,min(b.xy,c.xy))-vec2f(radius);let hi=max(a.xy,max(b.xy,c.xy))+vec2f(radius);
  let low=vec2u(clamp(floor(lo),vec2f(0.),vec2f(f32(p.dims.x),f32(p.dims.y))));
  let high=vec2u(clamp(ceil(hi)+vec2f(1.),vec2f(0.),vec2f(f32(p.dims.x),f32(p.dims.y))));
@@ -99,8 +105,9 @@ fn projected_vertex(base:u32)->vec3f{return vec3f(bitcast<f32>(projected[base]),
 fn cross2(a:vec3f,b:vec3f,pixel:vec2f)->f32{return (pixel.x-a.x)*(b.y-a.y)-(pixel.y-a.y)*(b.x-a.x);}
 // Each bin entry owns one primitive/tile pair. Two parallel reductions avoid
 // serial pointer walks and keep exact nearest-distance/declaration-order ties.
-fn coverage(i:u32,pixel:vec2f)->f32{
- let miss=bitcast<f32>(0x7f800000u);let x=u32(pixel.x);let y=u32(pixel.y);let dst=i*16u;
+// The depth key of primitive i at pixel, or NO_HIT_KEY.
+fn coverage(i:u32,pixel:vec2f)->u32{
+ let miss=NO_HIT_KEY;let x=u32(pixel.x);let y=u32(pixel.y);let dst=i*16u;
  if(x<projected[dst+10u]||y<projected[dst+11u]||x>=projected[dst+12u]||y>=projected[dst+13u]){return miss;}
  let flags=primitive_flags(i);let kind=flags&255u;let radius=bitcast<f32>(projected[dst+9u]);
  let a=projected_vertex(dst);let b=projected_vertex(dst+3u);let c=projected_vertex(dst+6u);var hit=a.z;
@@ -115,9 +122,9 @@ fn coverage(i:u32,pixel:vec2f)->f32{
   hit=a.z+cross2(a,c,pixel)/(-den)*(b.z-a.z)+ab/den*(c.z-a.z);
  }
  if((flags&0x80000000u)!=0u){hit=0.;}
- let at=y*p.dims.x+x;let surface=bitcast<f32>(frame[p.dims.x*p.dims.y+at]);
- if(!(hit>=0.&&hit<miss)){atomicOr(&counters[1],8u);return miss;}
- if(hit>surface){return miss;}return hit;
+ let at=y*p.dims.x+x;let surface=frame[p.dims.x*p.dims.y+at];
+ if(!(hit>=0.&&hit<=MAX_FINITE)){atomicOr(&counters[1],8u);return miss;}
+ if(surface!=NO_HIT_KEY&&hit>bitcast<f32>(surface)){return miss;}return bitcast<u32>(hit);
 }
 fn raster_tile(group:vec3u,local:vec3u,choose_id:bool){
  let link=group.y*256u+group.x;
@@ -128,11 +135,11 @@ fn raster_tile(group:vec3u,local:vec3u,choose_id:bool){
  let high=min(origin+vec2u(p.dims.w),vec2u(projected[dst+12u],projected[dst+13u]));
  for(var dy=0u;dy<2u;dy++){for(var dx=0u;dx<2u;dx++){
   let pixel=low+local.xy+vec2u(dx,dy)*8u;if(any(pixel>=high)){continue;}
-  let hit=coverage(i,vec2f(pixel));if(hit==bitcast<f32>(0x7f800000u)){continue;}
+  let key=coverage(i,vec2f(pixel));if(key==NO_HIT_KEY){continue;}
   // Surface and vector winners must coexist so translucent tissue can transmit a vessel.
   let surface_primitive=is_mesh(i);
   let lane=select(1u,0u,surface_primitive);
-  let at=pixel.y*p.dims.x+pixel.x+lane*p.dims.x*p.dims.y;let key=bitcast<u32>(hit);
+  let at=pixel.y*p.dims.x+pixel.x+lane*p.dims.x*p.dims.y;
   if(choose_id){if(key==atomicLoad(&depth_keys[at])){atomicMin(&winners[at],i);}}
   else{atomicMin(&depth_keys[at],key);}
  }}
