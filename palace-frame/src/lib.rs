@@ -1417,6 +1417,9 @@ impl FrameSize {
     }
 }
 
+/// Bound of `CameraControls::focus_xyz`, in reference-volume extents.
+pub const MAX_NORMALIZED_FOCUS: f32 = 1000.0;
+
 /// User-controlled orientation and zoom applied to Palace's fitted volume camera.
 ///
 /// The 3D pane sends a unit quaternion in physical XYZ so each drag can rotate around the
@@ -1425,8 +1428,9 @@ impl FrameSize {
 pub struct CameraControls {
     pub orbit_delta: [i32; 2],
     pub zoom: f32,
-    /// Target within the reference volume, as normalized physical XYZ coordinates.
-    /// Omitted controls retain the fitted volume centre.
+    /// Orbit target as normalized physical XYZ coordinates of the reference volume (0..1 spans
+    /// it). Placed layers can lie well outside the reference volume, so any finite value within
+    /// `MAX_NORMALIZED_FOCUS` extents is accepted. Omitted controls retain the fitted volume centre.
     pub focus_xyz: Option<[f32; 3]>,
     /// A unit XYZW quaternion rotating the fitted camera in physical XYZ. When present it
     /// supersedes the legacy turntable drag and allows camera-local rotations at every angle.
@@ -1498,9 +1502,10 @@ impl CameraControls {
                     || !(0.99..=1.01).contains(&length_squared)
             })
             || self.focus_xyz.is_some_and(|focus| {
-                focus
-                    .iter()
-                    .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+                focus.iter().any(|value| {
+                    !value.is_finite()
+                        || !(-MAX_NORMALIZED_FOCUS..=MAX_NORMALIZED_FOCUS).contains(value)
+                })
             })
         {
             return Err(FrameError::InvalidCamera {
@@ -2768,6 +2773,9 @@ fn camera_for_volume(
     // Rays, projection and picking all derive from this same camera.
     const MIN_DOLLY: f32 = 0.25;
     camera.trackball.move_inout(10.0 * (1.0 - controls.zoom.max(MIN_DOLLY)));
+    // The fitted far plane (20 fitted distances) would cut a zoomed-out view of a scene whose
+    // placed layers extend beyond the reference volume; keep it 20 eye distances out.
+    camera.far_plane = camera.far_plane.max(20.0 * camera.trackball.eye.length());
     if controls.zoom < MIN_DOLLY {
         let tangent=(camera.fov.to_radians()*0.5).tan()*(controls.zoom/MIN_DOLLY);
         camera.fov=(2.0*tangent.atan()).to_degrees();
@@ -3265,6 +3273,21 @@ mod tests {
     }
 
     #[test]
+    fn far_zoom_keeps_the_scene_inside_the_far_plane() {
+        let metadata = volume_metadata_for_geometry([32, 64, 64]);
+        let fitted = camera_for_volume(metadata, Default::default(), CameraControls::default()).unwrap();
+        let far = camera_for_volume(
+            metadata,
+            Default::default(),
+            CameraControls { zoom: 50.0, ..Default::default() },
+        )
+        .unwrap();
+        let distance = far.trackball.eye.length();
+        assert!(distance > 40.0 * fitted.far_plane / 20.0 * 0.99);
+        assert!(far.far_plane >= 20.0 * distance * 0.999);
+    }
+
+    #[test]
     fn camera_controls_reject_nonfinite_or_unbounded_input() {
         assert!(CameraControls::default().validate().is_ok());
         assert!(CameraControls {
@@ -3326,8 +3349,15 @@ mod tests {
         for axis in 0..3 {
             assert!((from_eye[axis] / distance - basis.forward[axis]).abs() < 1e-5);
         }
+        // A target on a layer placed beside the reference volume is valid; an unbounded one not.
         assert!(CameraControls {
-            focus_xyz: Some([1.01, 0.5, 0.5]),
+            focus_xyz: Some([2.5, -0.5, 0.5]),
+            ..controls
+        }
+        .validate()
+        .is_ok());
+        assert!(CameraControls {
+            focus_xyz: Some([1.0e6, 0.5, 0.5]),
             ..controls
         }
         .validate()
