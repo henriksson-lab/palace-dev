@@ -3151,6 +3151,95 @@ mod tests {
         );
     }
 
+    /// A whole-organ scene places about a hundred pieces side by side. Every source beyond the
+    /// former 64-channel bound must still be sampled (removing it changes the frame), while the
+    /// per-ray state stays bounded (the shader keeps one bit per channel).
+    #[test]
+    fn placed_scene_of_ninety_sources_samples_every_source() {
+        const SOURCES: usize = 90;
+        let metadata = VolumeMetaData {
+            dimensions: [16_u32; 3].into(),
+            chunk_size: LocalVoxelPosition::fill(8.into()),
+        };
+        let render = |runtime: &mut RunTime, skip: Option<usize>| {
+            let mut sources = Vec::new();
+            let mut transfers = Vec::new();
+            for index in 0..SOURCES {
+                if Some(index) == skip {
+                    continue;
+                }
+                // Source 0 is a transparent 160-unit reference box the camera is fitted to; the
+                // others are 16-unit balls on a 5x5x4 grid inside it.
+                let spacing = if index == 0 { 10. } else { 1. };
+                sources.push(operators::procedural::ball(
+                    metadata,
+                    palace_core::array::VolumeEmbeddingData {
+                        spacing: [spacing; 3].into(),
+                    },
+                ));
+                let cell = index.saturating_sub(1);
+                let offset = |axis: usize| 5. + 30. * [cell % 5, (cell / 5) % 5, cell / 25][axis] as f32;
+                transfers.push(ScalarTransfer {
+                    window: if index == 0 { [2., 3.] } else { [0., 1.] },
+                    color_srgb: [255, 128 + (index % 100) as u8, 64],
+                    opacity: 0.3,
+                    inverted: false,
+                    opacity_reference_scale: 1.,
+                    render_mode: ScalarRenderMode::Volume,
+                    placement: if index == 0 {
+                        ScalarPlacement::IDENTITY
+                    } else {
+                        ScalarPlacement::new([
+                            [1., 0., 0., offset(0)],
+                            [0., 1., 0., offset(1)],
+                            [0., 0., 1., offset(2)],
+                        ])
+                        .unwrap()
+                    },
+                    displacement: None,
+                });
+            }
+            let frame = render_volumes_with_camera_frame(
+                sources,
+                FrameSize::new(128, 96).unwrap(),
+                CameraControls::default(),
+                transfers,
+            )
+            .unwrap();
+            for _ in 0..64 {
+                let result = render_frame_pair_with_runtime_versioned(
+                    runtime,
+                    frame.clone(),
+                    frame.clone(),
+                    None,
+                    true,
+                )
+                .unwrap();
+                if result.is_final() {
+                    return result.attachments.color().pixels().to_vec();
+                }
+            }
+            panic!("ninety-source native frame failed to converge");
+        };
+        let mut runtime = RunTime::build()
+            .devices(vec![0])
+            .finish(256 << 20, 256 << 20)
+            .unwrap();
+        let all = render(&mut runtime, None);
+        assert!(
+            all.chunks_exact(4).filter(|p| p[0] > 5).count() > 500,
+            "the placed balls are missing"
+        );
+        assert_eq!(all, render(&mut runtime, None), "repeat frames must be identical");
+        for skip in [10, 64, 70, SOURCES - 1] {
+            assert_ne!(
+                all,
+                render(&mut runtime, Some(skip)),
+                "source {skip} of {SOURCES} does not contribute"
+            );
+        }
+    }
+
     #[test]
     fn expired_deadline_still_produces_a_complete_stable_volume_preview() {
         let make_frame = |preview_only| {

@@ -291,23 +291,25 @@ bool update_state(inout float t, inout u8vec4 state_color, u8vec4 color, float s
 }
 
 #if NUM_CHANNELS >= 2
+// Channel order is part of the scene contract. Every channel is composed at the same physical
+// sample, in ascending channel order, into one layer, and the ray accumulator then advances once;
+// blending completed 2-D frames would be incorrect. Composition streams channel by channel, so
+// per-ray state does not grow with the channel count. A channel the ray is outside of (or whose
+// colour is transparent) leaves the layer unchanged.
+void compose_channel_sample(inout vec4 layer, u8vec4 sample_color, float step_size) {
+    const float REFERENCE_STEP_SIZE_INV = 256.0;
+    vec4 sample_value = to_uniform(sample_color);
+    sample_value.a = 1.0 - pow(
+        1.0 - sample_value.a, step_size * REFERENCE_STEP_SIZE_INV);
+    layer.rgb += (1.0 - layer.a) * sample_value.a * sample_value.rgb;
+    layer.a += (1.0 - layer.a) * sample_value.a;
+}
+
 bool update_multi_channel_state(
     inout float t,
     inout u8vec4 state_color,
-    u8vec4 samples[NUM_CHANNELS],
-    float step_size
+    vec4 layer
 ) {
-    const float REFERENCE_STEP_SIZE_INV = 256.0;
-    // Channel order is part of the scene contract. Compose every channel at this physical sample,
-    // then advance the ray accumulator once; blending completed 2-D frames would be incorrect.
-    vec4 layer = vec4(0.0);
-    for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
-        vec4 sample_value = to_uniform(samples[channel]);
-        sample_value.a = 1.0 - pow(
-            1.0 - sample_value.a, step_size * REFERENCE_STEP_SIZE_INV);
-        layer.rgb += (1.0 - layer.a) * sample_value.a * sample_value.rgb;
-        layer.a += (1.0 - layer.a) * sample_value.a;
-    }
     vec4 accumulated = to_uniform(state_color);
     accumulated.rgb += (1.0 - accumulated.a) * layer.rgb;
     accumulated.a += (1.0 - accumulated.a) * layer.a;
@@ -413,6 +415,55 @@ float distance_to_brick_exit(vec3 voxel, vec3 voxel_dir, float[3] position, Tens
         }
     }
     return max(limit, 0.0);
+}
+#endif
+
+#if NUM_CHANNELS >= 2
+// Per-ray set of channels the remaining ray segment may still sample, one bit per channel.
+#define ACTIVE_WORDS ((NUM_CHANNELS + 31) / 32)
+// Chunk-sample states cached per ray, direct-mapped by channel. Only channels the current sample
+// lies inside use a slot, and placed pieces rarely overlap, so a few slots serve any scene size.
+#define SAMPLE_SLOTS (NUM_CHANNELS < 16 ? NUM_CHANNELS : 16)
+#define NO_SLOT_OWNER 0xffffffffu
+// Most pyramid levels of a multi-channel raycast (checked on the CPU, MAX_RAYCAST_LEVELS).
+#define MAX_RAY_LEVELS 24
+
+// Whether the ray from `p_ray` along `dir` (unit length) may sample `channel` within the next
+// `remaining` ray distance at any pyramid level: the level-0 source box, dilated by one
+// coarsest-level voxel (coarser levels round their extent up), is tested in level-0 voxels.
+// Displaced channels may fold content anywhere and are always reachable.
+bool ray_may_reach_channel(uint channel, vec3 p_ray, vec3 dir, float remaining) {
+#ifdef DISPLACEMENT_BINDING
+    if(displacement.values[channel * 16u] > 0.0) {
+        return true;
+    }
+#endif
+    LOD fine = vol.levels[channel * consts.num_levels];
+    LOD coarse = vol.levels[channel * consts.num_levels + consts.num_levels - 1u];
+    vec3 fine_spacing = to_glsl_vec3(fine.spacing);
+    vec3 margin = to_glsl_vec3(coarse.spacing) / fine_spacing + vec3(0.5);
+    vec3 voxel = world_to_voxel(source_from_ray_point(fine, p_ray), fine);
+    vec3 voxel_dir = source_from_ray_direction(fine, dir) / fine_spacing;
+    vec3 dims = vec3(to_glsl_uvec3(fine.dimensions));
+    float t_near = 0.0;
+    float t_far = max(remaining, 0.0);
+    for(int a = 0; a < 3; ++a) {
+        float low = -0.5 - margin[a];
+        float high = dims[a] - 0.5 + margin[a];
+        float c = voxel[a];
+        float v = voxel_dir[a];
+        if(v == 0.0) {
+            if(c < low || c > high) {
+                return false;
+            }
+        } else {
+            float x = (low - c) / v;
+            float y = (high - c) / v;
+            t_near = max(t_near, min(x, y));
+            t_far = min(t_far, max(x, y));
+        }
+    }
+    return t_near <= t_far;
 }
 
 // Ray distance until a ray currently outside the source box may enter it (infinite if never).
@@ -523,7 +574,7 @@ void main()
             u8vec4 state_color = t == 0.0 ? u8vec4(0) : state_colors.values[gID];
             float previous_intensity = consts.reset_state != 0
                 ? 0.0
-                : state_previous.values[gID * NUM_CHANNELS];
+                : state_previous.values[gID];
 
             if(t != T_DONE) {
 
@@ -573,16 +624,61 @@ void main()
                 // Cache chunk access between try_sample calls
                 ChunkSampleState sample_state = init_chunk_sample_state();
 #if NUM_CHANNELS >= 2
-                ChunkSampleState channel_sample_states[NUM_CHANNELS];
-                for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
-                    channel_sample_states[channel] = init_chunk_sample_state();
+                // Channels this ray may still sample in this dispatch. Every per-sample loop
+                // below visits only these, so a sample costs the channels along the ray, not all
+                // channels of the scene; a ray that reaches none is finished.
+                uint reach_bits[ACTIVE_WORDS];
+                for(uint w = 0u; w < ACTIVE_WORDS; ++w) {
+                    reach_bits[w] = 0u;
                 }
+                bool any_active = false;
+                {
+                    vec3 p_now = start + t * dir;
+                    for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                        if(ray_may_reach_channel(channel, p_now, dir, t_end - t)) {
+                            reach_bits[channel >> 5u] |= 1u << (channel & 31u);
+                            any_active = true;
+                        }
+                    }
+                }
+                if(!any_active) {
+                    t = t_end + 1.0;
+                }
+                // Per level, the largest pixel footprint and the smallest step over all channels:
+                // the LOD choice and step of every sample then cost O(1) instead of a pass over
+                // the channels, and stay exactly what they were (the same over every channel,
+                // whichever the ray reaches, so they do not depend on where a dispatch resumes).
+                float level_footprint_x[MAX_RAY_LEVELS];
+                float level_footprint_y[MAX_RAY_LEVELS];
+                float level_step[MAX_RAY_LEVELS];
+                for(uint l = 0u; l < consts.num_levels && l < MAX_RAY_LEVELS; ++l) {
+                    level_footprint_x[l] = 0.0;
+                    level_footprint_y[l] = 0.0;
+                    level_step[l] = uintBitsToFloat(0x7F800000u);
+                    for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                        LOD channel_level = vol.levels[channel * consts.num_levels + l];
+                        vec3 spacing = to_glsl_vec3(channel_level.spacing);
+                        level_footprint_x[l] = max(level_footprint_x[l],
+                            length(abs(source_from_ray_direction(channel_level, dir_x)) * spacing));
+                        level_footprint_y[l] = max(level_footprint_y[l],
+                            length(abs(source_from_ray_direction(channel_level, dir_y)) * spacing));
+                        level_step[l] = min(level_step[l],
+                            length(abs(source_from_ray_direction(channel_level, dir)) * spacing)
+                                / oversampling_factor);
+                    }
+                }
+                ChunkSampleState channel_sample_states[SAMPLE_SLOTS];
+                uint slot_owner[SAMPLE_SLOTS];
 #ifdef CHANNEL_CONST_TABLES
-                ChunkSampleState channel_table_states[NUM_CHANNELS];
-                for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
-                    channel_table_states[channel] = init_chunk_sample_state();
-                }
+                ChunkSampleState channel_table_states[SAMPLE_SLOTS];
 #endif
+                for(uint slot = 0u; slot < SAMPLE_SLOTS; ++slot) {
+                    channel_sample_states[slot] = init_chunk_sample_state();
+                    slot_owner[slot] = NO_SLOT_OWNER;
+#ifdef CHANNEL_CONST_TABLES
+                    channel_table_states[slot] = init_chunk_sample_state();
+#endif
+                }
 #endif
                 ChunkSampleState cbt_sample_state = init_chunk_sample_state();
                 uint speculative_samples = 0u; // samples marched by this dispatch
@@ -610,7 +706,13 @@ void main()
                     while(level_num < consts.num_levels - 1) {
                         uint next = level_num+1;
                         bool any_channel_needs_finer = false;
-                        for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+#if NUM_CHANNELS >= 2
+                        any_channel_needs_finer =
+                            level_footprint_x[next] >= pixel_dist_x * lod_coarseness
+                            || level_footprint_y[next] >= pixel_dist_y * lod_coarseness;
+#else
+                        {
+                            uint channel = 0u;
                             LOD next_level = vol.levels[channel * consts.num_levels + next];
                             vec3 next_spacing = to_glsl_vec3(next_level.spacing);
                             vec3 channel_dir_x = source_from_ray_direction(next_level, dir_x);
@@ -621,6 +723,7 @@ void main()
                                 || left_spacing_dist >= pixel_dist_x * lod_coarseness
                                 || top_spacing_dist >= pixel_dist_y * lod_coarseness;
                         }
+#endif
                         if(any_channel_needs_finer) {
                             break;
                         }
@@ -641,14 +744,7 @@ void main()
 
                     float step = length(abs(source_dir) * to_glsl_vec3(level.spacing)) / oversampling_factor;
 #if NUM_CHANNELS >= 2
-                    for(uint channel = 1u; channel < NUM_CHANNELS; ++channel) {
-                        LOD channel_level = vol.levels[channel * consts.num_levels + level_num];
-                        vec3 channel_dir = source_from_ray_direction(channel_level, dir);
-                        float channel_step = length(
-                            abs(channel_dir) * to_glsl_vec3(channel_level.spacing)
-                        ) / oversampling_factor;
-                        step = min(step, channel_step);
-                    }
+                    step = level_step[level_num];
 #endif
 
                     #if defined(CONST_TABLE_DTYPE) && NUM_CHANNELS == 1
@@ -716,7 +812,10 @@ void main()
 
                     #if NUM_CHANNELS >= 2
                     {
-                        u8vec4 sample_colors[NUM_CHANNELS];
+                        // The channels at this sample, composed in channel order as they are
+                        // sampled (see compose_channel_sample) with the base step.
+                        vec4 layer = vec4(0.0);
+                        float norm_step = step / diag;
                         bool missing = false;
                         bool any_found = false;
 #ifdef CHANNEL_CONST_TABLES
@@ -726,7 +825,11 @@ void main()
                         bool all_uniform = true;
                         float uniform_distance = uintBitsToFloat(0x7F800000u);
 #endif
-                        for(uint channel = 0u; channel < NUM_CHANNELS; ++channel) {
+                        for(uint w = 0u; w < ACTIVE_WORDS; ++w) {
+                        uint sample_bits = reach_bits[w];
+                        while(sample_bits != 0u) {
+                            uint channel = w * 32u + uint(findLSB(sample_bits));
+                            sample_bits &= sample_bits - 1u;
                             uint tensor_level = channel * consts.num_levels + level_num;
                             LOD channel_level = vol.levels[tensor_level];
                             TensorMetaData(3) channel_metadata;
@@ -736,7 +839,6 @@ void main()
                                 channel, source_from_ray_point(channel_level, p_ray));
                             vec3 channel_voxel_f = world_to_voxel(channel_point, channel_level);
                             float[3] channel_position = from_glsl(round(channel_voxel_f));
-#ifdef CHANNEL_CONST_TABLES
                             bool inside_source = all(less_than_equal(fill(to_int(channel_position), 0), to_int(channel_position)))
                                 && all(less_than(to_int(channel_position), to_int(channel_metadata.dimensions)));
 #ifdef DISPLACEMENT_BINDING
@@ -747,16 +849,44 @@ void main()
 #endif
                             vec3 channel_voxel_dir = source_from_ray_direction(channel_level, dir)
                                 / to_glsl_vec3(channel_level.spacing);
-                            if(inside_source && has_const_table(channel_level)) {
+                            if(!inside_source) {
+                                // Outside: transparent. Once the ray has passed the source for
+                                // good, later samples skip the channel.
+                                float entry = may_leap
+                                    ? distance_to_box_entry(channel_voxel_f, channel_voxel_dir, channel_metadata)
+                                    : 0.0;
+                                if(isinf(entry) && !ray_may_reach_channel(channel, p_ray, dir, t_end - t)) {
+                                    reach_bits[w] &= ~(1u << (channel & 31u));
+                                }
+#ifdef CHANNEL_CONST_TABLES
+                                if(may_leap) {
+                                    uniform_distance = min(uniform_distance, entry);
+                                } else {
+                                    all_uniform = false;
+                                }
+#endif
+                                continue;
+                            }
+                            uint slot = channel % SAMPLE_SLOTS;
+                            if(slot_owner[slot] != channel) {
+                                slot_owner[slot] = channel;
+                                channel_sample_states[slot] = init_chunk_sample_state();
+#ifdef CHANNEL_CONST_TABLES
+                                channel_table_states[slot] = init_chunk_sample_state();
+#endif
+                            }
+#ifdef CHANNEL_CONST_TABLES
+                            if(has_const_table(channel_level)) {
                                 bool is_const;
                                 float const_value;
                                 int table_result = lookup_const_brick(
                                     channel_level, channel_metadata, channel_position, use_table,
-                                    channel_table_states[channel], is_const, const_value);
+                                    channel_table_states[slot], is_const, const_value);
                                 if(table_result == SAMPLE_RES_FOUND && is_const) {
                                     // The brick is uniform: classify the table value and never
                                     // request (or upload) the brick itself.
-                                    sample_colors[channel] = classify_channel(channel, const_value);
+                                    compose_channel_sample(
+                                        layer, classify_channel(channel, const_value), norm_step);
                                     any_found = true;
                                     if(may_leap) {
                                         uniform_distance = min(uniform_distance, distance_to_brick_exit(
@@ -770,7 +900,7 @@ void main()
                                 if(table_result == SAMPLE_RES_NOT_PRESENT && !speculative) {
                                     // Learn whether the brick is constant before loading it.
                                     uint64_t query_value = pack_tensor_query_value(
-                                        channel_table_states[channel].chunk_pos_linear,
+                                        channel_table_states[slot].chunk_pos_linear,
                                         channel_level.const_table_index);
                                     try_insert_into_hash_table(
                                         request_table.values, REQUEST_TABLE_SIZE, query_value);
@@ -778,16 +908,6 @@ void main()
                                     all_uniform = false;
                                     continue;
                                 }
-                            }
-                            if(!inside_source) {
-                                sample_colors[channel] = u8vec4(0);
-                                if(may_leap) {
-                                    uniform_distance = min(uniform_distance, distance_to_box_entry(
-                                        channel_voxel_f, channel_voxel_dir, channel_metadata));
-                                } else {
-                                    all_uniform = false;
-                                }
-                                continue;
                             }
                             all_uniform = false;
 #endif
@@ -800,26 +920,25 @@ void main()
                                 channel_level.page_table_root,
                                 use_table,
                                 USE_TABLE_SIZE,
-                                channel_sample_states[channel],
+                                channel_sample_states[slot],
                                 channel_intensity_raw
                             );
-                            if(channel_sample_states[channel].result == SAMPLE_RES_NOT_PRESENT) {
+                            if(channel_sample_states[slot].result == SAMPLE_RES_NOT_PRESENT) {
                                 if(speculative) {
                                     // Speculative completion: the finest resident coarser level
                                     // stands in; nothing is requested.
                                     float coarse_intensity;
                                     uint coarse_level;
                                     if(sample_resident_coarser(channel, level_num, p_ray, use_table, coarse_intensity, coarse_level)) {
-                                        sample_colors[channel] = classify_channel(channel, coarse_intensity);
+                                        compose_channel_sample(
+                                            layer, classify_channel(channel, coarse_intensity), norm_step);
                                         any_found = true;
                                         speculative_level = max(speculative_level, coarse_level);
-                                    } else {
-                                        sample_colors[channel] = u8vec4(0);
                                     }
                                     continue;
                                 }
                                 uint64_t query_value = pack_tensor_query_value(
-                                    channel_sample_states[channel].chunk_pos_linear,
+                                    channel_sample_states[slot].chunk_pos_linear,
                                     tensor_level
                                 );
                                 try_insert_into_hash_table(
@@ -830,20 +949,21 @@ void main()
                                 missing = true;
                                 continue;
                             }
-                            if(channel_sample_states[channel].result == SAMPLE_RES_OUTSIDE) {
-                                sample_colors[channel] = u8vec4(0);
-                            } else {
-                                sample_colors[channel] = classify_channel(
-                                    channel, float(channel_intensity_raw));
+                            if(channel_sample_states[slot].result != SAMPLE_RES_OUTSIDE) {
+                                compose_channel_sample(
+                                    layer, classify_channel(channel, float(channel_intensity_raw)), norm_step);
                                 any_found = true;
                             }
+                        }
                         }
                         if(missing) {
                             break;
                         }
                         float this_step = step;
 #ifdef CHANNEL_CONST_TABLES
-                        if(all_uniform && uniform_distance > step) {
+                        // Leap only over a transparent composition: a visible one would need
+                        // recomposing with the leap's step, so it is marched at the base step.
+                        if(all_uniform && uniform_distance > step && layer.a <= 0.0) {
                             // Stay on the step grid and never pass the first sample that may
                             // differ (the leap ends at or before the nearest border).
                             this_step = isinf(uniform_distance)
@@ -856,9 +976,7 @@ void main()
                             continue;
                         }
                         float sample_t = t;
-                        float norm_step = this_step / diag;
-                        bool contributed = update_multi_channel_state(
-                            t, state_color, sample_colors, norm_step);
+                        bool contributed = update_multi_channel_state(t, state_color, layer);
                         if(contributed && ray_distance == uintBitsToFloat(0x7F800000u)) {
                             ray_distance = eep.entry_distance + sample_t;
                         }
@@ -968,7 +1086,7 @@ void main()
                 } else {
                 state_cache.values[gID] = t;
                 state_colors.values[gID] = state_color;
-                state_previous.values[gID * NUM_CHANNELS] = previous_intensity;
+                state_previous.values[gID] = previous_intensity;
                 // The progressive march must never poison the paired attachment with an
                 // indeterminate distance. `+infinity` is the declared no-hit sentinel; a
                 // non-finite/negative intermediate value is not a valid physical distance.

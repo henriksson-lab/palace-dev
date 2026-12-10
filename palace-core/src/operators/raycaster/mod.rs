@@ -1099,11 +1099,24 @@ pub fn raycast_multi_placed<E: ElementType>(
     )
 }
 
-/// Most channels (sources) one raycast composes. Per-channel transfer functions are reached by
-/// device address, so this bounds per-ray state (per-channel sample/table lookup states and
-/// colours in the shader, i.e. local memory), not bindings. The per-dispatch sample bound
-/// scales with the channel count, so a larger scene costs more dispatches, not longer ones.
-pub const MAX_RAYCAST_CHANNELS: usize = 64;
+/// Most channels (sources) one raycast composes. Per-channel transfer functions, LOD records and
+/// displacement headers live in storage buffers sized by the scene, and the shader composes
+/// channels as it samples them, keeping a fixed number of cached sample states per ray
+/// (`SAMPLE_SLOTS`) and one bit per channel for the channels the ray may still reach. Per-ray
+/// state thus grows by one bit per channel; this bound only keeps the per-ray reachability
+/// pre-pass (one box test per channel and dispatch) and the feedback tensor indices (16 bits:
+/// two per channel and level) small.
+pub const MAX_RAYCAST_CHANNELS: usize = 256;
+
+/// Channels assumed to be sampled at each ray step when bounding the per-dispatch work: a sample
+/// visits only the channels whose sources the ray may still reach (pieces placed side by side
+/// rarely overlap along a ray), not every channel of the scene. The bound adapts to the measured
+/// dispatch time from there.
+const ASSUMED_CHANNELS_PER_SAMPLE: usize = 16;
+
+/// Most pyramid levels of a multi-channel raycast: the shader keeps a per-ray table of each
+/// level's footprint and step over all channels (`MAX_RAY_LEVELS` in raycaster.glsl).
+pub const MAX_RAYCAST_LEVELS: usize = 24;
 
 /// Per-dispatch ray sample bounds (in samples times channels, see raycaster.glsl): initial and
 /// largest value, and the smallest per-ray bound.
@@ -1156,6 +1169,12 @@ fn raycast_multi_placed_with<E: ElementType>(
         );
     }
     let first = &inputs[0];
+    if first.levels.len() > MAX_RAYCAST_LEVELS {
+        return Err(format!(
+            "multi-channel Palace raycasting supports at most {MAX_RAYCAST_LEVELS} pyramid levels"
+        )
+        .into());
+    }
     if first.levels.is_empty()
         || inputs
             .iter()
@@ -1421,7 +1440,7 @@ fn raycast_impl<E: ElementType>(
                         device,
                         pos,
                         "state_previous_scalar",
-                        Layout::array::<f32>(m_out.chunk_size.hmul() * **num_channels).unwrap(),
+                        Layout::array::<f32>(m_out.chunk_size.hmul()).unwrap(),
                     ))
                     .await;
                 let state_previous = state_previous.init(|v| {
@@ -1464,8 +1483,9 @@ fn raycast_impl<E: ElementType>(
 
                 // Per-tile bound on the samples a ray marches per dispatch, adapted to the
                 // measured dispatch time (starts conservatively: a sample costs one pass over
-                // every source).
-                let max_dispatch_samples = (MAX_DISPATCH_CHANNEL_SAMPLES / **num_channels as u32)
+                // the sources the ray reaches, up to ASSUMED_CHANNELS_PER_SAMPLE of them).
+                let sampled_channels = (**num_channels).min(ASSUMED_CHANNELS_PER_SAMPLE) as u32;
+                let max_dispatch_samples = (MAX_DISPATCH_CHANNEL_SAMPLES / sampled_channels)
                     .max(MIN_DISPATCH_SAMPLES);
                 let dispatch_budget = ctx
                     .submit(ctx.access_state_cache::<u32>(pos, "dispatch_samples", 1))
@@ -1474,7 +1494,7 @@ fn raycast_impl<E: ElementType>(
                     dispatch_budget.init(|r| {
                         crate::data::fill_uninit(
                             r,
-                            (INITIAL_DISPATCH_CHANNEL_SAMPLES / **num_channels as u32)
+                            (INITIAL_DISPATCH_CHANNEL_SAMPLES / sampled_channels)
                                 .clamp(MIN_DISPATCH_SAMPLES, max_dispatch_samples),
                         );
                     })
@@ -2243,7 +2263,7 @@ mod shader_tests {
         }
 
         let u16_dtype = DType::scalar(crate::dtypes::ScalarType::U16);
-        for channels in [2, 3, 4, 8, 16, 32, MAX_RAYCAST_CHANNELS] {
+        for channels in [2, 3, 4, 8, 16, 32, 64, 100, MAX_RAYCAST_CHANNELS] {
             for (placed, coalesced) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 for (tables, displaced) in [(false, false), (true, false), (true, true)] {
