@@ -79,11 +79,13 @@ layout(std430, binding = 7) buffer PreviousScalarBuffer {
 } state_previous;
 
 #ifdef DISPLACEMENT_BINDING
-// Per-channel uniform cubic B-spline displacement (pull-back), summed over up to four grids
+// Per-channel uniform cubic B-spline displacement (pull-back), summed over up to
+// MAX_DISPLACEMENT_LEVELS grids
 // (levels) with two or three axes. Header: 16 floats per channel: level count, offset x, y, z
 // (added to the source-physical point to obtain the field frame), unit_scale (field units ->
 // source physical units), level table offset. Level record: 16 floats: dims, axis 0, 1, 2,
-// n 0, 1, 2, origin 0, 1, 2, inverse spacing 0, 1, 2, coefficient offset.
+// n 0, 1, 2, origin 0, 1, 2, inverse spacing 0, 1, 2, coefficient offset. The level table offset and
+// the coefficient offsets are u32 bit patterns (floatBitsToUint), exact past 2^24 words.
 // Coefficients: row-major (n2, n1, n0), three interleaved components per knot.
 layout(std430, binding = DISPLACEMENT_BINDING) buffer DisplacementBuffer {
     float values[];
@@ -104,12 +106,12 @@ vec3 displace_point(uint channel, vec3 p) {
     }
     vec3 q = p + vec3(displacement.values[h + 1u], displacement.values[h + 2u],
                       displacement.values[h + 3u]);
-    uint table = uint(displacement.values[h + 5u]);
+    uint table = floatBitsToUint(displacement.values[h + 5u]);
     int dims = int(displacement.values[table]);
     ivec3 axes = ivec3(int(displacement.values[table + 1u]), int(displacement.values[table + 2u]),
                        int(displacement.values[table + 3u]));
     vec3 d = vec3(0.0);
-    for(int level = 0; level < 4; ++level) {
+    for(int level = 0; level < MAX_DISPLACEMENT_LEVELS; ++level) {
         if(level >= levels) break;
         uint r = table + 16u * uint(level);
         ivec3 n = ivec3(int(displacement.values[r + 4u]), int(displacement.values[r + 5u]),
@@ -127,7 +129,7 @@ vec3 displace_point(uint channel, vec3 p) {
         ivec3 base = ivec3(b) - 1;
         if(dims != 3) base.z = 0;
         int z_taps = dims == 3 ? 4 : 1;
-        uint coefficients = uint(displacement.values[r + 13u]);
+        uint coefficients = floatBitsToUint(displacement.values[r + 13u]);
         for(int e = 0; e < 4; ++e) {
             if(e >= z_taps) break;
             int k = base.z + e;

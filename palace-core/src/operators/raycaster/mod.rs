@@ -860,8 +860,13 @@ pub struct RayDisplacementLevel {
     pub coefficients: std::sync::Arc<[f32]>,
 }
 
-/// Largest number of summed grids per displacement.
-pub const MAX_DISPLACEMENT_LEVELS: usize = 4;
+/// Largest number of summed grids per displacement (ROZT's `BSPLINE_MAX_GRIDS`; the shader loop
+/// bound is injected from this constant).
+pub const MAX_DISPLACEMENT_LEVELS: usize = 8;
+/// Largest number of coefficient floats over all displaced sources of one raycast: 64 MiB of
+/// storage buffer, half of the smallest `maxStorageBufferRange` Vulkan guarantees (2^27 bytes).
+/// Buffer offsets are stored as `u32` bits, so they are exact at any buffer size.
+pub const MAX_DISPLACEMENT_COEFFICIENTS: usize = 1 << 24;
 
 impl Identify for RayDisplacement {
     fn id(&self) -> Id {
@@ -922,8 +927,10 @@ impl RayDisplacement {
     /// Storage-buffer words. Per channel a 16-float header: level count, offset x, y, z (added
     /// to the source-physical point to obtain the field frame), unit_scale (field units to source
     /// physical units), level table offset. Per level a 16-float record: dims, axis 0, 1, 2,
-    /// n 0, 1, 2, origin 0, 1, 2, inverse spacing 0, 1, 2, coefficient offset. Coefficients:
-    /// row-major (n2, n1, n0), three interleaved components per knot.
+    /// n 0, 1, 2, origin 0, 1, 2, inverse spacing 0, 1, 2, coefficient offset. The two offsets
+    /// are `u32` bit patterns (`floatBitsToUint` in the shader), exact past 2^24 words; counts
+    /// stay float values (at most 1024 per axis). Coefficients: row-major (n2, n1, n0), three
+    /// interleaved components per knot.
     fn encode(displacements: &[Option<RayDisplacement>], channels: usize) -> Vec<f32> {
         let mut words = vec![0.0f32; 16 * channels];
         for (channel, displacement) in displacements.iter().enumerate().take(channels) {
@@ -937,7 +944,7 @@ impl RayDisplacement {
             words[h + 2] = displacement.physical_offset_xyz[1];
             words[h + 3] = displacement.physical_offset_xyz[2];
             words[h + 4] = displacement.unit_scale;
-            words[h + 5] = table as f32;
+            words[h + 5] = f32::from_bits(table as u32);
             words.resize(table + 16 * displacement.levels.len(), 0.0);
             for (index, level) in displacement.levels.iter().enumerate() {
                 let r = table + 16 * index;
@@ -949,7 +956,7 @@ impl RayDisplacement {
                     words[r + 7 + d] = level.origin.get(d).copied().unwrap_or(0.0);
                     words[r + 10 + d] = level.spacing.get(d).map_or(0.0, |spacing| 1.0 / spacing);
                 }
-                words[r + 13] = offset as f32;
+                words[r + 13] = f32::from_bits(offset as u32);
                 words.extend_from_slice(&level.coefficients);
             }
         }
@@ -977,7 +984,7 @@ pub fn raycast_multi_placed_displaced<E: ElementType>(
             .flatten()
             .map(RayDisplacement::coefficient_count)
             .sum::<usize>()
-            > (1 << 22)
+            > MAX_DISPLACEMENT_COEFFICIENTS
     {
         return Err("Palace displacement requires one valid field (or none) per source".into());
     }
@@ -1018,7 +1025,7 @@ pub fn raycast_multi_sources<E: ElementType>(
             .flatten()
             .map(RayDisplacement::coefficient_count)
             .sum::<usize>()
-            > (1 << 22)
+            > MAX_DISPLACEMENT_COEFFICIENTS
     {
         return Err("Palace displacement requires one valid field (or none) per source".into());
     }
@@ -1586,6 +1593,7 @@ fn raycast_impl<E: ElementType>(
                             // the optional displacement table.
                             let s = if has_displacement {
                                 s.define("DISPLACEMENT_BINDING", 8)
+                                    .define("MAX_DISPLACEMENT_LEVELS", MAX_DISPLACEMENT_LEVELS)
                             } else {
                                 s
                             };
@@ -2200,6 +2208,45 @@ mod shader_tests {
             .expect("native isosurface shader must compile");
     }
 
+    fn level(counts: [u32; 3]) -> RayDisplacementLevel {
+        let n = counts.iter().map(|n| *n as usize).product::<usize>();
+        RayDisplacementLevel {
+            axes: vec![0, 1, 2],
+            origin: vec![0.0; 3],
+            spacing: vec![10.0; 3],
+            counts,
+            coefficients: std::sync::Arc::from(vec![0.5f32; 3 * n]),
+        }
+    }
+
+    fn displacement(levels: Vec<RayDisplacementLevel>) -> RayDisplacement {
+        RayDisplacement { physical_offset_xyz: [0.0; 3], unit_scale: 1.0, levels }
+    }
+
+    #[test]
+    fn up_to_max_levels_are_valid() {
+        assert!(displacement((0..MAX_DISPLACEMENT_LEVELS).map(|_| level([4, 4, 4])).collect()).valid());
+        assert!(!displacement((0..=MAX_DISPLACEMENT_LEVELS).map(|_| level([4, 4, 4])).collect()).valid());
+    }
+
+    #[test]
+    fn buffer_offsets_are_exact_past_float_integer_precision() {
+        // Two channels; the second's table and coefficients start past 2^24 words, where float
+        // values only hold even integers.
+        let big = displacement(vec![level([256, 256, 86])]);
+        let small = displacement(vec![level([4, 4, 4]), level([5, 5, 5])]);
+        let words = RayDisplacement::encode(&[Some(big.clone()), Some(small)], 2);
+        let table = words[16 + 5].to_bits() as usize;
+        assert!(table > 1 << 24, "{table}");
+        assert_eq!(table, 2 * 16 + 16 + big.coefficient_count());
+        assert_eq!(words[16].round() as usize, 2, "level count stays a float");
+        let first = words[table + 13].to_bits() as usize;
+        let second = words[table + 16 + 13].to_bits() as usize;
+        assert_eq!(first, table + 32);
+        assert_eq!(second, first + 3 * 64);
+        assert!(words[first..second].iter().all(|v| *v == 0.5));
+    }
+
     #[test]
     fn single_source_const_table_variant_compiles_to_spirv_without_a_device() {
         #[repr(C)]
@@ -2293,7 +2340,9 @@ mod shader_tests {
                         shader
                     };
                     let shader = if displaced {
-                        shader.define("DISPLACEMENT_BINDING", 8)
+                        shader
+                            .define("DISPLACEMENT_BINDING", 8)
+                            .define("MAX_DISPLACEMENT_LEVELS", MAX_DISPLACEMENT_LEVELS)
                     } else {
                         shader
                     };
