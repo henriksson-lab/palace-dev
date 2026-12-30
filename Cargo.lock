@@ -290,6 +290,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bindgen"
 version = "0.70.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2501,9 +2507,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "newvolim-bspline"
+version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/rozt.git?rev=25b8a75567837b4bc924547546a3fa6127968f96#25b8a75567837b4bc924547546a3fa6127968f96"
+dependencies = [
+ "base64",
+ "miniz_oxide",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "newvolim-protocol"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/rozt.git?rev=25b8a75567837b4bc924547546a3fa6127968f96#25b8a75567837b4bc924547546a3fa6127968f96"
 dependencies = [
+ "newvolim-bspline",
  "rmp-serde",
  "schemars",
  "serde",
@@ -2514,6 +2534,7 @@ dependencies = [
 [[package]]
 name = "newvolim-render"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/rozt.git?rev=25b8a75567837b4bc924547546a3fa6127968f96#25b8a75567837b4bc924547546a3fa6127968f96"
 dependencies = [
  "newvolim-protocol",
  "newvolim-scene",
@@ -2523,6 +2544,7 @@ dependencies = [
 [[package]]
 name = "newvolim-scene"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/rozt.git?rev=25b8a75567837b4bc924547546a3fa6127968f96#25b8a75567837b4bc924547546a3fa6127968f96"
 dependencies = [
  "newvolim-protocol",
  "serde",
@@ -4315,6 +4337,7 @@ dependencies = [
 [[package]]
 name = "spatial-mesh-asset"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "serde",
  "serde_json",

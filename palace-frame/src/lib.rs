@@ -3578,7 +3578,7 @@ mod tests {
     #[test]
     fn local_zarr_first_opacity_distance_is_measured_from_the_camera() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+            .join("../../rozt/test-data/cells3d-anisotropic.ome.zarr");
         if !root.is_dir() {
             return;
         }
@@ -3798,7 +3798,7 @@ mod tests {
     #[test]
     fn geometry_camera_rays_match_the_file_opening_path() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+            .join("../../rozt/test-data/cells3d-anisotropic.ome.zarr");
         if !root.is_dir() {
             return;
         }
@@ -3891,7 +3891,7 @@ mod tests {
     #[test]
     fn batched_local_zarr_rays_match_the_per_pixel_path_exactly() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+            .join("../../rozt/test-data/cells3d-anisotropic.ome.zarr");
         if !root.is_dir() {
             return;
         }
@@ -3947,7 +3947,7 @@ mod tests {
     #[test]
     fn local_zarr_render_carries_a_real_first_opacity_surface() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-data/cells3d-anisotropic.ome.zarr");
+            .join("../../rozt/test-data/cells3d-anisotropic.ome.zarr");
         if !root.is_dir() {
             return;
         }

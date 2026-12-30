@@ -8,7 +8,7 @@ description = "Portable bounded brick-pool spike for the Palace wgpu backend"
 [dependencies]
 palace-core = { path = "../palace-core", default-features = false }
 palace-wgpu = { path = "../palace-wgpu" }
-newvolim-render = { path = "../../crates/newvolim-render" }
-newvolim-scene = { path = "../../crates/newvolim-scene" }
+newvolim-render = { git = "https://github.com/henriksson-lab/rozt.git", rev = "25b8a75567837b4bc924547546a3fa6127968f96" }
+newvolim-scene = { git = "https://github.com/henriksson-lab/rozt.git", rev = "25b8a75567837b4bc924547546a3fa6127968f96" }
 pollster = "1"
 wgpu = "30"

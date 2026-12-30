@@ -151,6 +151,7 @@ fn main() -> Result<(), String> {
         .as_ref()
         .and_then(|volume| (volume.channels.len() == 1).then(|| volume.channels[0].transfer))
         .unwrap_or(PortableChannelTransfer {
+            inverted: false,
             color_srgb: [255, 255, 255],
             window_start: 0.0,
             window_end: u16::MAX as f64,
@@ -675,6 +676,7 @@ fn portable_volume_input(input: &VolumeInput) -> Result<PortableVolumeInput, Str
             input.dimensions,
             PortableScalarType::Uint16,
             PortableChannelTransfer {
+                inverted: false,
                 color_srgb: [255, 255, 255],
                 window_start: 0.0,
                 window_end: u16::MAX as f64,
