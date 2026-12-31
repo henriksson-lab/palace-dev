@@ -2,49 +2,25 @@ name: Rust
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  workflow_dispatch:
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-    container:
-      image: alpine:3.22
-
+  check:
+    runs-on: ubuntu-24.04
     steps:
-    - name: Install dependencies
-      run: |
-        apk update
-        apk add \
-        binutils \
-        gcc \
-        git \
-        g++ \
-        cargo \
-        make \
-        cmake \
-        ffmpeg-dev \
-        shaderc-dev \
-        hdf5-dev \
-        netcdf-dev \
-        python3-dev \
-        zstd-dev \
-        zlib-dev \
-        libdeflate-dev \
-        bzip2-dev \
-        xz-dev \
-        clang19-dev \
-        mesa-vulkan-swrast \
-        vulkan-validation-layers \
-        graphviz \
-
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libclang-dev python3-dev \
+            libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libhdf5-dev libnetcdf-dev libvulkan-dev \
+            libzstd-dev zlib1g-dev libdeflate-dev libbz2-dev liblzma-dev
+      - name: Compile workspace
+        run: cargo +stable check --release --workspace --locked

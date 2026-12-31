@@ -601,6 +601,8 @@ pub enum Shading {
 /// Scalar interpretation used while marching a ray. Isosurfaces retain the previous scalar per
 /// pixel across progressive passes, so a missing chunk or deadline cannot lose a crossing at the
 /// resume boundary.
+#[cfg_attr(feature = "python", gen_stub_pyclass_enum)]
+#[cfg_attr(feature = "python", pyclass(eq, eq_int))]
 #[derive(state_link::State, Clone, Copy, Debug, PartialEq, Eq, id::Identify)]
 pub enum RenderMode {
     Volume,
@@ -622,6 +624,8 @@ impl Shading {
     }
 }
 
+#[cfg_attr(feature = "python", gen_stub_pyclass_enum)]
+#[cfg_attr(feature = "python", pyclass(eq, eq_int))]
 #[derive(state_link::State, Clone, Copy, Debug, PartialEq, Eq, Identify)]
 pub enum RaycastQuality {
     Progressive,
